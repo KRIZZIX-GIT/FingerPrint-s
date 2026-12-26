@@ -66,27 +66,40 @@ public final class DeviceCompatProfile {
         String crdroid = sysProp("ro.crdroid.version");
         String pixelos = sysProp("ro.pixelos.version");
         String oneui = sysProp("ro.build.version.oneui");
+        String sep = sysProp("ro.build.version.sep");
 
         String detail = "evo=" + evo + " nothing=" + nothing + " miui=" + miui + " hyper=" + hyper
             + " oplus=" + oplus + " lineage=" + lineage + " crdroid=" + crdroid + " pixelos=" + pixelos
-            + " oneui=" + oneui;
+            + " oneui=" + oneui + " sep=" + sep;
         RomFamily rom = classify(Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.BRAND, Build.DISPLAY,
-            Build.FINGERPRINT, evo, nothing, miui, hyper, oplus, lineage, crdroid, pixelos, oneui);
+            Build.FINGERPRINT, evo, nothing, miui, hyper, oplus, lineage, crdroid, pixelos, oneui, sep);
         return new DeviceCompatProfile(Build.VERSION.SDK_INT, rom, detail);
+    }
+
+    /** Pure classification, unit-testable (14-arg compatibility overload). */
+    static RomFamily classify(
+        int sdk, String manufacturer, String brand, String display, String fingerprint,
+        String evo, String nothing, String miui, String hyper, String oplus,
+        String lineage, String crdroid, String pixelos, String oneui
+    ) {
+        return classify(sdk, manufacturer, brand, display, fingerprint,
+            evo, nothing, miui, hyper, oplus, lineage, crdroid, pixelos, oneui, "");
     }
 
     /** Pure classification, unit-testable. */
     static RomFamily classify(
         int sdk, String manufacturer, String brand, String display, String fingerprint,
         String evo, String nothing, String miui, String hyper, String oplus,
-        String lineage, String crdroid, String pixelos, String oneui
+        String lineage, String crdroid, String pixelos, String oneui, String sep
     ) {
         String all = (nz(manufacturer) + " " + nz(brand) + " " + nz(display) + " " + nz(fingerprint))
             .toLowerCase(Locale.ROOT);
         if (!nz(evo).isEmpty() || all.contains("evolution")) return RomFamily.EVOLUTION_X;
         if (!nz(nothing).isEmpty() || nz(manufacturer).toLowerCase(Locale.ROOT).contains("nothing")
             || all.contains("nothing")) return RomFamily.NOTHING_OS;
-        if (!nz(oneui).isEmpty() || nz(manufacturer).toLowerCase(Locale.ROOT).contains("samsung")) return RomFamily.ONE_UI;
+        if (!nz(oneui).isEmpty() || !nz(sep).isEmpty()
+            || nz(manufacturer).toLowerCase(Locale.ROOT).contains("samsung")
+            || nz(brand).toLowerCase(Locale.ROOT).contains("samsung")) return RomFamily.ONE_UI;
         if (!nz(miui).isEmpty() || !nz(hyper).isEmpty()
             || nz(manufacturer).toLowerCase(Locale.ROOT).matches(".*(xiaomi|redmi|poco).*")) return RomFamily.HYPEROS_MIUI;
         if (!nz(oplus).isEmpty()
@@ -113,9 +126,25 @@ public final class DeviceCompatProfile {
         }
     }
 
-    /** Android 14+ (SDK 34) AOSP UDFPS overlay tends to swallow touches on the sensor. */
+    /** Android 14+ (SDK 34) AOSP/One UI UDFPS overlay tends to swallow touches on the sensor. */
     public boolean strictUdfpsTouchStealing() {
-        return sdkInt >= 34;
+        return sdkInt >= 34 || rom == RomFamily.ONE_UI;
+    }
+
+    /** Smart default scanner type when the user has not explicitly chosen one yet. */
+    public int defaultScannerType() {
+        switch (rom) {
+            case ONE_UI:
+                return TouchDetectorOverlayService.SCANNER_ULTRASONIC;
+            case PIXEL_AOSP:
+            case EVOLUTION_X:
+            case NOTHING_OS:
+            case OXYGEN_COLOR_OS:
+            case HYPEROS_MIUI:
+                return TouchDetectorOverlayService.SCANNER_OPTICAL;
+            default:
+                return TouchDetectorOverlayService.SCANNER_ULTRASONIC;
+        }
     }
 
     /** Keywords that identify fingerprint/UDFPS views in accessibility events, ROM-aware. */
@@ -133,7 +162,7 @@ public final class DeviceCompatProfile {
                 k.addAll(Arrays.asList("oplus", "fod"));
                 break;
             case ONE_UI:
-                k.addAll(Arrays.asList("fod", "samsung"));
+                k.addAll(Arrays.asList("sec_biometric", "sem_fingerprint", "knox", "fod", "samsung"));
                 break;
             case EVOLUTION_X:
             case PIXEL_AOSP:

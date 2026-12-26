@@ -405,7 +405,9 @@ public class LiquidDropView extends View {
     private float iconDiameter = 260f;
     private float offsetX = 0f;
     private float offsetY = 0f;
-    private boolean hasBg = false;
+    private static final int MAX_ICON_DECODE_SIDE = 512;
+    private boolean hasRealBg = false;
+    private boolean bgShaderBound = false;
     private int animMode = MODE_EMOJI;
     private int emojiTrail = EMOJI_TRAIL_FAN;
 
@@ -576,7 +578,72 @@ private boolean animActive = false;
         this.animMode = mode;
     }
 
-    public void setCustomIcon(int type, String symbol, File gifOrImageFile) {
+    /** Computes downscaled decode dimensions capped at maxSide while preserving aspect ratio. */
+    static int[] computeTargetDecodeSize(int srcW, int srcH, int maxSide) {
+        if (srcW <= 0 || srcH <= 0 || maxSide <= 0) return new int[]{Math.max(1, srcW), Math.max(1, srcH)};
+        int longest = Math.max(srcW, srcH);
+        if (longest <= maxSide) return new int[]{srcW, srcH};
+        float scale = (float) maxSide / longest;
+        return new int[]{
+            Math.max(1, Math.round(srcW * scale)),
+            Math.max(1, Math.round(srcH * scale))
+        };
+    }
+
+    /** Computes center-crop drawable bounds {left, top, right, bottom} inside a square of radius halfBox. */
+    static int[] computeCenterCropBounds(int cx, int cy, int halfBox, int intrinsicW, int intrinsicH) {
+        int box = Math.max(1, halfBox * 2);
+        if (intrinsicW <= 0 || intrinsicH <= 0 || intrinsicW == intrinsicH) {
+            return new int[]{cx - halfBox, cy - halfBox, cx + halfBox, cy + halfBox};
+        }
+        float scale = Math.max((float) box / intrinsicW, (float) box / intrinsicH);
+        int dw = Math.max(box, Math.round(intrinsicW * scale));
+        int dh = Math.max(box, Math.round(intrinsicH * scale));
+        int left = cx - dw / 2;
+        int top = cy - dh / 2;
+        return new int[]{left, top, left + dw, top + dh};
+    }
+
+    private Drawable decodeCustomIconDrawable(File file) {
+        ImageDecoder.OnHeaderDecodedListener listener = (decoder, info, source) -> {
+            android.util.Size sz = info.getSize();
+            int[] target = computeTargetDecodeSize(sz.getWidth(), sz.getHeight(), MAX_ICON_DECODE_SIDE);
+            decoder.setTargetSize(target[0], target[1]);
+        };
+        try {
+            return ImageDecoder.decodeDrawable(ImageDecoder.createSource(file), listener);
+        } catch (Throwable firstErr) {
+            try {
+                return ImageDecoder.decodeDrawable(ImageDecoder.createSource(file), (decoder, info, source) -> {
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                    android.util.Size sz = info.getSize();
+                    int[] target = computeTargetDecodeSize(sz.getWidth(), sz.getHeight(), MAX_ICON_DECODE_SIDE);
+                    decoder.setTargetSize(target[0], target[1]);
+                });
+            } catch (Throwable secondErr) {
+                try {
+                    android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+                    o.inJustDecodeBounds = true;
+                    android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(), o);
+                    if (o.outWidth > 0 && o.outHeight > 0) {
+                        int sample = 1;
+                        while (Math.max(o.outWidth / (sample * 2), o.outHeight / (sample * 2)) >= MAX_ICON_DECODE_SIDE) {
+                            sample *= 2;
+                        }
+                        o.inJustDecodeBounds = false;
+                        o.inSampleSize = sample;
+                        Bitmap bmp = android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(), o);
+                        if (bmp != null) {
+                            return new android.graphics.drawable.BitmapDrawable(getResources(), bmp);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return null;
+    }
+
+    public boolean setCustomIcon(int type, String symbol, File gifOrImageFile) {
         this.iconType = type;
         if (symbol != null && !symbol.isEmpty()) {
             this.customSymbol = symbol;
@@ -586,24 +653,34 @@ private boolean animActive = false;
         }
         customDrawable = null;
 
-        if (type == ICON_GIF && gifOrImageFile != null && gifOrImageFile.exists()) {
-            try {
-                ImageDecoder.Source src = ImageDecoder.createSource(gifOrImageFile);
-                Drawable d = ImageDecoder.decodeDrawable(src);
+        boolean loaded = (type != ICON_GIF);
+        if (type == ICON_GIF && gifOrImageFile != null && gifOrImageFile.exists() && gifOrImageFile.length() > 0L) {
+            Drawable d = decodeCustomIconDrawable(gifOrImageFile);
+            if (d != null) {
                 d.setCallback(new Drawable.Callback() {
                     @Override public void invalidateDrawable(Drawable who) { invalidate(); }
-                    @Override public void scheduleDrawable(Drawable who, Runnable what, long when) { postDelayed(what, when - android.os.SystemClock.uptimeMillis()); }
+                    @Override public void scheduleDrawable(Drawable who, Runnable what, long when) {
+                        postDelayed(what, Math.max(0L, when - android.os.SystemClock.uptimeMillis()));
+                    }
                     @Override public void unscheduleDrawable(Drawable who, Runnable what) { removeCallbacks(what); }
                 });
                 if (d instanceof AnimatedImageDrawable) {
                     ((AnimatedImageDrawable) d).start();
                 }
                 customDrawable = d;
-            } catch (Exception e) {
-                e.printStackTrace();
+                loaded = true;
             }
         }
         invalidate();
+        return loaded;
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        if (customDrawable instanceof AnimatedImageDrawable) {
+            ((AnimatedImageDrawable) customDrawable).stop();
+        }
     }
 
     public void resetIdleIcon() {
@@ -629,7 +706,8 @@ private boolean animActive = false;
         m.postTranslate(dx, dy);
         bgShader.setLocalMatrix(m);
         shader.setInputShader("uBg", bgShader);
-        hasBg = true;
+        hasRealBg = true;
+        bgShaderBound = true;
     }
 
     public void setGeometry(float cx, float cy, float dia) {
@@ -718,7 +796,9 @@ private boolean animActive = false;
             if (iconType == ICON_SYMBOL) {
                 int prevTextAlpha = iconTextPaint.getAlpha();
                 iconTextPaint.setAlpha(alphaByte);
-                iconTextPaint.setTextSize(iconR * 1.18f);
+                int cpCount = customSymbol.codePointCount(0, customSymbol.length());
+                float sizeFactor = (cpCount <= 1) ? 1.15f : (cpCount == 2 ? 0.85f : 0.65f);
+                iconTextPaint.setTextSize(iconR * sizeFactor);
                 Paint.FontMetrics fm = iconTextPaint.getFontMetrics();
                 float textY = centerY - (fm.ascent + fm.descent) * 0.5f;
                 canvas.drawText(customSymbol, centerX, textY, iconTextPaint);
@@ -727,12 +807,14 @@ private boolean animActive = false;
                 int half = Math.round(iconR * 0.96f);
                 int cxInt = Math.round(centerX);
                 int cyInt = Math.round(centerY);
+                int[] b = computeCenterCropBounds(cxInt, cyInt, half,
+                    customDrawable.getIntrinsicWidth(), customDrawable.getIntrinsicHeight());
                 canvas.save();
                 clipPath.reset();
                 clipPath.addCircle(centerX, centerY, iconR * 0.97f, Path.Direction.CW);
                 canvas.clipPath(clipPath);
                 customDrawable.setAlpha(alphaByte);
-                customDrawable.setBounds(cxInt - half, cyInt - half, cxInt + half, cyInt + half);
+                customDrawable.setBounds(b[0], b[1], b[2], b[3]);
                 customDrawable.draw(canvas);
                 canvas.restore();
             }
@@ -741,15 +823,13 @@ private boolean animActive = false;
         // 2. Шейдерная волна разблокировки (масштабируется по effectDiameter)
         if (!animActive) return;
 
-        if (!hasBg) {
+        if (!bgShaderBound) {
             Bitmap dummy = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
             dummy.eraseColor(0xFF101C28);
             shader.setInputShader("uBg", new BitmapShader(dummy, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
-            shader.setFloatUniform("uHasBg", 0f);
-            hasBg = true;
-        } else {
-            shader.setFloatUniform("uHasBg", 1f);
+            bgShaderBound = true;
         }
+        shader.setFloatUniform("uHasBg", hasRealBg ? 1f : 0f);
 
         float baseDurationNs = (animMode == MODE_FULLSCREEN) ? 1_150_000_000f : 1_050_000_000f;
         float durationNs = baseDurationNs / Math.max(0.2f, animSpeedMultiplier);

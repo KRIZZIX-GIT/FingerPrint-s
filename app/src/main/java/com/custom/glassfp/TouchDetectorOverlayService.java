@@ -20,6 +20,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
@@ -110,9 +111,23 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     break;
                 case Intent.ACTION_SCREEN_ON: {
                     long now = SystemClock.uptimeMillis();
+                    boolean wasLocked = prevLocked;
+                    boolean wasUnlockHandled = unlockHandled;
+                    boolean wasBlocked = blockedByNonFp;
                     boolean recentAodTouch = scannerTouched && lastTouchMs > 0L && (now - lastTouchMs) <= 1_500L;
                     long prevTouchTime = lastTouchMs;
-                    resetState(isLocked());
+                    boolean lockedNow = isLocked();
+
+                    // Instant AOD / screen-off ultrasonic unlock (e.g. Samsung One UI):
+                    // device is already unlocked by the time ACTION_SCREEN_ON arrives.
+                    if (!lockedNow && wasLocked && !wasUnlockHandled && !wasBlocked) {
+                        Log.i(ROOT_TAG, "ACTION_SCREEN_ON: instant AOD/ultrasonic unlock detected");
+                        onUnlocked();
+                        syncWallpaper();
+                        break;
+                    }
+
+                    resetState(lockedNow);
                     if (prevLocked) {
                         mountTouchWatcher();
                         syncRootMonitor();
@@ -278,10 +293,18 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         return Math.hypot(x - cx, y - cy) <= radius;
     }
 
+    /**
+     * Android 14-16 / One UI often obfuscates ACTION_OUTSIDE coordinates to (0,0) or clamps
+     * them to the 1x1 watcher window bounds (<= 1, <= 1).
+     */
+    static boolean isObfuscatedOutsideCoord(float x, float y) {
+        return x <= 1f && y <= 1f;
+    }
+
     private boolean isNearScanner(MotionEvent ev) {
         float x = (ev.getRawX() != 0f) ? ev.getRawX() : ev.getX();
         float y = (ev.getRawY() != 0f) ? ev.getRawY() : ev.getY();
-        if (x <= 0f && y <= 0f) {
+        if (isObfuscatedOutsideCoord(x, y)) {
             return true;
         }
         return isPointNearScanner(x, y);
@@ -330,6 +353,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             params.gravity = Gravity.TOP | Gravity.START;
             params.x = 0;
             params.y = 0;
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
 
             wm.addView(touchWatcher, params);
         } catch (Throwable t) {
@@ -470,6 +494,26 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             || (lastTouchMs > 0L && (SystemClock.uptimeMillis() - lastTouchMs) <= 2_500L);
     }
 
+    /**
+     * Pure testable check for whether a TYPE_VIEW_CLICKED event is an actual PIN/password/pattern key.
+     * Explicitly excludes Keyguard/SecKeyguard and fingerprint/biometric views (prevents One UI false positives).
+     */
+    static boolean isCredentialClick(String clsRaw, String descRaw) {
+        String cls = clsRaw != null ? clsRaw.toLowerCase(Locale.ROOT) : "";
+        String desc = descRaw != null ? descRaw.toLowerCase(Locale.ROOT) : "";
+        if (cls.contains("fingerprint") || cls.contains("udfps") || cls.contains("gxzw")
+            || cls.contains("biometric") || cls.contains("fod")
+            || desc.contains("fingerprint") || desc.contains("отпечат") || desc.contains("biometric")) {
+            return false;
+        }
+        return cls.contains("pin_button") || cls.contains("numpad") || cls.contains("sec_num_pad")
+            || cls.contains("lockpattern") || cls.contains("password") || cls.contains("pin")
+            || cls.contains("key_enter") || cls.contains("key_delete")
+            || desc.contains("digit") || desc.contains("pin") || desc.contains("delete")
+            || desc.contains("стереть") || desc.contains("password") || desc.contains("пароль")
+            || desc.contains("пин");
+    }
+
     private void detectNonFingerprintEvent(AccessibilityEvent event) {
         CharSequence pkgCs = event.getPackageName();
         String pkg = (pkgCs != null) ? pkgCs.toString().toLowerCase(Locale.ROOT) : "";
@@ -492,19 +536,12 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         // (TYPE_WINDOW_CONTENT_CHANGED / TYPE_WINDOW_STATE_CHANGED mentioning AlternateBouncer,
         // securitycontainer, face unlock status, etc.) are emitted while unlocking with the
         // fingerprint on Evolution X / AOSP 16 and must NOT block or kill the animation.
-        boolean fpRelated = cls.contains("fingerprint") || cls.contains("udfps") || cls.contains("gxzw")
-            || desc.contains("fingerprint") || desc.contains("отпечат");
-
         boolean textChangedInField = type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
             && (cls.contains("edittext") || cls.contains("password") || cls.contains("pin")
                 || cls.contains("textview") || event.isPassword());
 
         boolean clickedCredentialKey = type == AccessibilityEvent.TYPE_VIEW_CLICKED
-            && !fpRelated
-            && (cls.contains("pin") || cls.contains("password") || cls.contains("numpad")
-                || cls.contains("lockpattern") || cls.contains("key")
-                || desc.contains("digit") || desc.contains("pin") || desc.contains("delete")
-                || desc.contains("стереть") || desc.contains("password") || desc.contains("пароль"));
+            && isCredentialClick(cls, desc);
 
         if (textChangedInField || clickedCredentialKey) {
             if (hasRecentScannerTouch()) {
@@ -575,7 +612,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     }
 
     private void playAnimation(boolean requireLocked) {
-        if (!isScreenOn() || (requireLocked && !isLocked()) || blockedByNonFp) {
+        if ((requireLocked && (!isScreenOn() || !isLocked())) || blockedByNonFp) {
             Log.i(ROOT_TAG, "playAnimation skipped: requireLocked=" + requireLocked + " screenOn=" + isScreenOn()
                 + " locked=" + isLocked() + " blockedByNonFp=" + blockedByNonFp);
             return;
@@ -591,7 +628,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
 
         SharedPreferences prefs = getSharedPreferences("fp_prefs", MODE_PRIVATE);
-        int scannerType = prefs.getInt("scanner_type", SCANNER_ULTRASONIC);
+        int scannerType = prefs.getInt("scanner_type", profile().defaultScannerType());
         int speedPct = Math.max(50, Math.min(200, prefs.getInt("anim_speed_pct", 100)));
         float baseSpeed = speedPct / 100f;
         float speed = (scannerType == SCANNER_OPTICAL)
@@ -646,19 +683,33 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS |
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         );
         dropParams.gravity = Gravity.TOP | Gravity.START;
         dropParams.x = left;
         dropParams.y = top;
+        dropParams.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
 
         try {
             wm.addView(dropView, dropParams);
             isAttached = true;
-            Log.i(ROOT_TAG, "playAnimation: overlay attached " + boxW + "x" + boxH + " at (" + left + "," + top + ")");
+            Log.i(ROOT_TAG, "playAnimation: overlay attached (a11y) " + boxW + "x" + boxH + " at (" + left + "," + top + ")");
             dropView.triggerDrop(this::onAnimationDone);
         } catch (Throwable t) {
+            if (Settings.canDrawOverlays(this)) {
+                try {
+                    dropParams.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+                    wm.addView(dropView, dropParams);
+                    isAttached = true;
+                    Log.i(ROOT_TAG, "playAnimation: overlay attached (app-overlay fallback) " + boxW + "x" + boxH);
+                    dropView.triggerDrop(this::onAnimationDone);
+                    return;
+                } catch (Throwable t2) {
+                    Log.w(ROOT_TAG, "playAnimation: fallback addView failed", t2);
+                }
+            }
             animActive = false;
             Log.w(ROOT_TAG, "playAnimation: addView failed", t);
         }
@@ -781,6 +832,16 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     @Override
     public void onInterrupt() {
         destroyOverlay("interrupt");
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        unmountTouchWatcher();
+        if (rootTouchMonitor != null) {
+            rootTouchMonitor.stop();
+        }
+        destroyOverlay("unbind");
+        return super.onUnbind(intent);
     }
 
     @Override

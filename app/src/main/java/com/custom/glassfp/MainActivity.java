@@ -537,7 +537,7 @@ public class MainActivity extends Activity {
 
         // Нижняя панель: Переключение режима сканера и Скорость
         SharedPreferences fpSp = prefs;
-        int curScanner = fpSp.getInt("scanner_type", 1);
+        int curScanner = fpSp.getInt("scanner_type", DeviceCompatProfile.get().defaultScannerType());
         int curSpeed = fpSp.getInt("anim_speed_pct", 100);
 
         LinearLayout bottomPanel = new LinearLayout(this);
@@ -951,24 +951,29 @@ public class MainActivity extends Activity {
 
     private void showIconPickerDialog() {
         String[] options = new String[] {
-            "Стоковый отпечаток Pixel (чистый экран)",
-            "Свой символ / Эмодзи",
-            "Своя GIF / Картинка из галереи"
+            tr("Стоковый отпечаток (чистый экран)", "Stock fingerprint (clean screen)"),
+            tr("Свой символ / Эмодзи", "Custom symbol / Emoji"),
+            tr("Своя GIF / Картинка из галереи", "Custom GIF / Image from gallery")
         };
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Значок сканера в оверлее")
+            .setTitle(tr("Значок сканера в оверлее", "Scanner icon in overlay"))
             .setItems(options, (dialog, which) -> {
                 if (which == 0) {
                     iconType = LiquidDropView.ICON_NONE;
                     previewDropView.setCustomIcon(iconType, customSymbol, null);
                     savePrefs();
-                    Toast.makeText(this, "Установлен стоковый режим (перевключи службу)", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, tr("Установлен стоковый режим", "Stock mode enabled"), Toast.LENGTH_SHORT).show();
                 } else if (which == 1) {
                     showSymbolInputDialog();
                 } else if (which == 2) {
                     Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);
                     pick.setType("image/*");
-                    startActivityForResult(Intent.createChooser(pick, "Выбери GIF или картинку"), REQ_PICK_GIF);
+                    pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivityForResult(
+                        Intent.createChooser(pick, tr("Выбери GIF или картинку", "Pick a GIF or image")),
+                        REQ_PICK_GIF
+                    );
                 }
             })
             .show();
@@ -1193,26 +1198,53 @@ public class MainActivity extends Activity {
     }
 
     private void saveCustomGif(Uri uri) {
-        try {
-            InputStream is = getContentResolver().openInputStream(uri);
-            if (is == null) return;
+        Toast.makeText(this, tr("Загрузка значка...", "Loading icon..."), Toast.LENGTH_SHORT).show();
+        bgExecutor.execute(() -> {
+            File tmpFile = new File(getFilesDir(), "custom_fp_icon.tmp");
             File outFile = new File(getFilesDir(), "custom_fp_icon.gif");
-            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                byte[] buf = new byte[8192];
-                int len;
-                while ((len = is.read(buf)) > 0) {
-                    fos.write(buf, 0, len);
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                if (is == null) {
+                    mainHandler.post(() -> Toast.makeText(this,
+                        tr("Не удалось открыть файл", "Could not open file"), Toast.LENGTH_SHORT).show());
+                    return;
                 }
+                try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                    byte[] buf = new byte[16384];
+                    int len;
+                    while ((len = is.read(buf)) > 0) {
+                        fos.write(buf, 0, len);
+                    }
+                    fos.flush();
+                }
+                if (!tmpFile.renameTo(outFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    tmpFile.renameTo(outFile);
+                }
+                mainHandler.post(() -> {
+                    iconType = LiquidDropView.ICON_GIF;
+                    boolean ok = previewDropView.setCustomIcon(iconType, customSymbol, outFile);
+                    if (ok) {
+                        savePrefs();
+                        previewDropView.triggerDrop(null);
+                        Toast.makeText(this, tr("Значок применён!", "Icon applied!"), Toast.LENGTH_SHORT).show();
+                    } else {
+                        iconType = LiquidDropView.ICON_NONE;
+                        previewDropView.setCustomIcon(iconType, customSymbol, null);
+                        Toast.makeText(this,
+                            tr("Формат изображения не поддерживается", "Unsupported image format"),
+                            Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Throwable e) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
+                mainHandler.post(() -> Toast.makeText(this,
+                    tr("Ошибка загрузки значка: ", "Failed to load icon: ") + e.getMessage(),
+                    Toast.LENGTH_SHORT).show());
             }
-            is.close();
-
-            iconType = LiquidDropView.ICON_GIF;
-            previewDropView.setCustomIcon(iconType, customSymbol, outFile);
-            savePrefs();
-            Toast.makeText(this, "GIF установлена! Перевключи службу", Toast.LENGTH_LONG).show();
-        } catch (Exception e) {
-            Toast.makeText(this, "Ошибка загрузки GIF: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-        }
+        });
     }
 
     private void saveWallpaperImage(Uri uri) {

@@ -66,4 +66,63 @@ public class CompatAndWallpaperTest {
 
         assertArrayEquals(new int[]{0, 0, 1080, 2400}, WallpaperExtractor.centerCropRect(1080, 2400, 1080, 2400));
     }
+
+    @Test
+    public void oneUiDetectionAndKeywords() {
+        // One UI 6/7/8/9 via ro.build.version.sep even when ro.build.version.oneui is empty
+        assertEquals(DeviceCompatProfile.RomFamily.ONE_UI, DeviceCompatProfile.classify(
+            36, "samsung", "samsung", "BP4A", "samsung/dm3q", "", "", "", "", "", "", "", "", "", "170000"));
+        assertEquals(DeviceCompatProfile.RomFamily.ONE_UI, DeviceCompatProfile.classify(
+            36, "Unknown", "Unknown", "x", "x", "", "", "", "", "", "", "", "", "90000", ""));
+
+        DeviceCompatProfile oneUi = new DeviceCompatProfile(36, DeviceCompatProfile.RomFamily.ONE_UI, "");
+        assertTrue(oneUi.strictUdfpsTouchStealing());
+        assertEquals(TouchDetectorOverlayService.SCANNER_ULTRASONIC, oneUi.defaultScannerType());
+        assertTrue(oneUi.matchesFingerprintKeyword("SecBiometricPromptView"));
+        assertTrue(oneUi.matchesFingerprintKeyword("sem_fingerprint_icon"));
+
+        DeviceCompatProfile pixel = new DeviceCompatProfile(36, DeviceCompatProfile.RomFamily.EVOLUTION_X, "");
+        assertEquals(TouchDetectorOverlayService.SCANNER_OPTICAL, pixel.defaultScannerType());
+    }
+
+    @Test
+    public void credentialClickExcludesKeyguardAndFingerprint() {
+        // Samsung One UI & AOSP lockscreen views must NEVER be blocked
+        assertFalse(TouchDetectorOverlayService.isCredentialClick("com.android.systemui.statusbar.phone.SecKeyguardBottomAreaView", ""));
+        assertFalse(TouchDetectorOverlayService.isCredentialClick("KeyguardIndicationTextView", "Keyguard"));
+        assertFalse(TouchDetectorOverlayService.isCredentialClick("UdfpsKeyOverlay", "Fingerprint sensor"));
+        assertFalse(TouchDetectorOverlayService.isCredentialClick("SecBiometricKeyView", "Отпечаток пальца"));
+
+        // Real PIN/password/pattern keys must still be blocked
+        assertTrue(TouchDetectorOverlayService.isCredentialClick("com.android.keyguard.NumPadKey", "5"));
+        assertTrue(TouchDetectorOverlayService.isCredentialClick("SecNumPadButton", "digit 3"));
+        assertTrue(TouchDetectorOverlayService.isCredentialClick("PasswordTextView", ""));
+        assertTrue(TouchDetectorOverlayService.isCredentialClick("android.widget.Button", "Стереть"));
+    }
+
+    @Test
+    public void obfuscatedOutsideCoords() {
+        assertTrue(TouchDetectorOverlayService.isObfuscatedOutsideCoord(0f, 0f));
+        assertTrue(TouchDetectorOverlayService.isObfuscatedOutsideCoord(1f, 1f));
+        assertTrue(TouchDetectorOverlayService.isObfuscatedOutsideCoord(-1f, 0.5f));
+        assertFalse(TouchDetectorOverlayService.isObfuscatedOutsideCoord(540f, 1750f));
+        assertFalse(TouchDetectorOverlayService.isObfuscatedOutsideCoord(100f, 0f));
+    }
+
+    @Test
+    public void customIconDecodeSizeAndCenterCrop() {
+        assertArrayEquals(new int[]{512, 384}, LiquidDropView.computeTargetDecodeSize(4000, 3000, 512));
+        assertArrayEquals(new int[]{384, 512}, LiquidDropView.computeTargetDecodeSize(3000, 4000, 512));
+        assertArrayEquals(new int[]{256, 256}, LiquidDropView.computeTargetDecodeSize(256, 256, 512));
+
+        // 16:9 image inside a 200x200 box centered at (500, 500) -> height=200, width=356
+        int[] b = LiquidDropView.computeCenterCropBounds(500, 500, 100, 1600, 900);
+        assertEquals(200, b[3] - b[1]);
+        assertTrue((b[2] - b[0]) > 350 && (b[2] - b[0]) < 360);
+        assertEquals(500, (b[0] + b[2]) / 2);
+        assertEquals(500, (b[1] + b[3]) / 2);
+
+        // Square image -> exact square bounds
+        assertArrayEquals(new int[]{400, 400, 600, 600}, LiquidDropView.computeCenterCropBounds(500, 500, 100, 500, 500));
+    }
 }
