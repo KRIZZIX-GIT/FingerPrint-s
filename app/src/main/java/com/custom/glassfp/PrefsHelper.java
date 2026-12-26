@@ -1,0 +1,76 @@
+package com.custom.glassfp;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.UserManager;
+
+/**
+ * Direct-Boot-safe SharedPreferences helper.
+ *
+ * When the device is locked before the very first unlock after reboot (Direct Boot),
+ * accessing credential-encrypted (CE) storage throws IllegalStateException.
+ * Critical settings are mirrored into device-protected (DE) storage so the service
+ * and BootReceiver never crash during Direct Boot.
+ */
+public final class PrefsHelper {
+
+    public static final String PREFS_NAME = "fp_prefs";
+    public static final String DE_PREFS_NAME = "fp_prefs_boot";
+
+    private PrefsHelper() {}
+
+    public static boolean isUserUnlocked(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            UserManager um = (UserManager) ctx.getSystemService(Context.USER_SERVICE);
+            return um == null || um.isUserUnlocked();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    public static SharedPreferences getPrefs(Context ctx) {
+        if (isUserUnlocked(ctx)) {
+            try {
+                return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            } catch (IllegalStateException ignored) {
+                // Fall back to device-protected storage if CE storage is not yet available
+            }
+        }
+        return ctx.createDeviceProtectedStorageContext()
+            .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    /** Copies essential service/boot preferences from CE storage to DE storage. */
+    public static void mirrorCriticalToDeviceProtected(Context ctx) {
+        if (!isUserUnlocked(ctx)) return;
+        try {
+            SharedPreferences src = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences dst = ctx.createDeviceProtectedStorageContext()
+                .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences.Editor ed = dst.edit();
+            ed.putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE,
+                src.getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false));
+            ed.putBoolean(TouchDetectorOverlayService.PREF_UNLOCK_FALLBACK,
+                src.getBoolean(TouchDetectorOverlayService.PREF_UNLOCK_FALLBACK, true));
+            ed.putInt("pos_x", src.getInt("pos_x", 540));
+            ed.putInt("pos_y", src.getInt("pos_y", 1750));
+            ed.putInt("size", src.getInt("size", 260));
+            ed.putInt("icon_size", src.getInt("icon_size", src.getInt("size", 260)));
+            ed.putInt("effect_size", src.getInt("effect_size", src.getInt("size", 260)));
+            ed.putInt("anim_mode", src.getInt("anim_mode", LiquidDropView.MODE_EMOJI));
+            ed.putInt("emoji_trail", src.getInt("emoji_trail", LiquidDropView.EMOJI_TRAIL_FAN));
+            ed.putInt("icon_type", src.getInt("icon_type", LiquidDropView.ICON_NONE));
+            ed.putString("custom_symbol", src.getString("custom_symbol", "FP"));
+            ed.putString("emoji_burst_set", src.getString("emoji_burst_set", LiquidDropView.DEFAULT_EMOJI_SET));
+            ed.putFloat("icon_crop_scale", src.getFloat("icon_crop_scale", 1f));
+            ed.putFloat("icon_crop_dx", src.getFloat("icon_crop_dx", 0f));
+            ed.putFloat("icon_crop_dy", src.getFloat("icon_crop_dy", 0f));
+            ed.putInt("anim_speed_pct", src.getInt("anim_speed_pct", 100));
+            if (src.contains("scanner_type")) {
+                ed.putInt("scanner_type", src.getInt("scanner_type", TouchDetectorOverlayService.SCANNER_ULTRASONIC));
+            }
+            ed.apply();
+        } catch (Throwable ignored) {}
+    }
+}

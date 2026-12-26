@@ -408,6 +408,9 @@ public class LiquidDropView extends View {
     private static final int MAX_ICON_DECODE_SIDE = 512;
     private boolean hasRealBg = false;
     private boolean bgShaderBound = false;
+    private float iconCropScale = 1f;
+    private float iconCropDx = 0f;
+    private float iconCropDy = 0f;
     private int animMode = MODE_EMOJI;
     private int emojiTrail = EMOJI_TRAIL_FAN;
 
@@ -604,6 +607,36 @@ private boolean animActive = false;
         return new int[]{left, top, left + dw, top + dh};
     }
 
+    /**
+     * Computes circular-cropped drawable bounds with user zoom (0.5x..4.0x) and normalized pan offset.
+     */
+    static int[] computeCroppedBounds(
+        int cx, int cy, int halfBox, int intrinsicW, int intrinsicH,
+        float zoom, float normDx, float normDy
+    ) {
+        int[] base = computeCenterCropBounds(cx, cy, halfBox, intrinsicW, intrinsicH);
+        float z = IconCropDialog.clampZoom(zoom);
+        float dx = IconCropDialog.clampNormOffset(normDx);
+        float dy = IconCropDialog.clampNormOffset(normDy);
+        int baseW = Math.max(1, base[2] - base[0]);
+        int baseH = Math.max(1, base[3] - base[1]);
+        int dw = Math.max(1, Math.round(baseW * z));
+        int dh = Math.max(1, Math.round(baseH * z));
+        int box = Math.max(1, halfBox * 2);
+        int shiftX = Math.round(dx * box);
+        int shiftY = Math.round(dy * box);
+        int left = cx - dw / 2 + shiftX;
+        int top = cy - dh / 2 + shiftY;
+        return new int[]{left, top, left + dw, top + dh};
+    }
+
+    public void setIconCrop(float scale, float normDx, float normDy) {
+        this.iconCropScale = IconCropDialog.clampZoom(scale);
+        this.iconCropDx = IconCropDialog.clampNormOffset(normDx);
+        this.iconCropDy = IconCropDialog.clampNormOffset(normDy);
+        invalidate();
+    }
+
     private Drawable decodeCustomIconDrawable(File file) {
         ImageDecoder.OnHeaderDecodedListener listener = (decoder, info, source) -> {
             android.util.Size sz = info.getSize();
@@ -735,8 +768,8 @@ private boolean animActive = false;
         onAnimEnd = onEnd;
 
         if (!isPreviewMode && iconType != ICON_NONE) {
-            popAnimator = ValueAnimator.ofFloat(1f, 1.38f);
-            popAnimator.setDuration(Math.max(35L, Math.round(120L / animSpeedMultiplier)));
+            popAnimator = ValueAnimator.ofFloat(1f, 1.32f);
+            popAnimator.setDuration(Math.max(60L, Math.round(220L / animSpeedMultiplier)));
             popAnimator.setInterpolator(new DecelerateInterpolator());
             popAnimator.addUpdateListener(anim -> {
                 float t = anim.getAnimatedFraction();
@@ -775,53 +808,11 @@ private boolean animActive = false;
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
-        // 1. Значок или GIF в покое (масштабируется по iconDiameter)
-        if (iconType != ICON_NONE && !hideIdleIconDuringTouch && idleRevealAlpha > 0.01f) {
-            float iconR = iconDiameter * 0.45f * touchPopScale;
-            int alphaByte = Math.min(255, Math.max(0, Math.round(idleRevealAlpha * 255f)));
-
-            Paint activeBg = (iconType == ICON_GIF) ? gifBgPaint : symbolBgPaint;
-            int prevBgAlpha = activeBg.getAlpha();
-            int prevBorderAlpha = iconBorderPaint.getAlpha();
-
-            activeBg.setAlpha(alphaByte);
-            iconBorderPaint.setAlpha((prevBorderAlpha * alphaByte) / 255);
-
-            canvas.drawCircle(centerX, centerY, iconR, activeBg);
-            canvas.drawCircle(centerX, centerY, iconR, iconBorderPaint);
-
-            activeBg.setAlpha(prevBgAlpha);
-            iconBorderPaint.setAlpha(prevBorderAlpha);
-
-            if (iconType == ICON_SYMBOL) {
-                int prevTextAlpha = iconTextPaint.getAlpha();
-                iconTextPaint.setAlpha(alphaByte);
-                int cpCount = customSymbol.codePointCount(0, customSymbol.length());
-                float sizeFactor = (cpCount <= 1) ? 1.15f : (cpCount == 2 ? 0.85f : 0.65f);
-                iconTextPaint.setTextSize(iconR * sizeFactor);
-                Paint.FontMetrics fm = iconTextPaint.getFontMetrics();
-                float textY = centerY - (fm.ascent + fm.descent) * 0.5f;
-                canvas.drawText(customSymbol, centerX, textY, iconTextPaint);
-                iconTextPaint.setAlpha(prevTextAlpha);
-            } else if (iconType == ICON_GIF && customDrawable != null) {
-                int half = Math.round(iconR * 0.96f);
-                int cxInt = Math.round(centerX);
-                int cyInt = Math.round(centerY);
-                int[] b = computeCenterCropBounds(cxInt, cyInt, half,
-                    customDrawable.getIntrinsicWidth(), customDrawable.getIntrinsicHeight());
-                canvas.save();
-                clipPath.reset();
-                clipPath.addCircle(centerX, centerY, iconR * 0.97f, Path.Direction.CW);
-                canvas.clipPath(clipPath);
-                customDrawable.setAlpha(alphaByte);
-                customDrawable.setBounds(b[0], b[1], b[2], b[3]);
-                customDrawable.draw(canvas);
-                canvas.restore();
-            }
+        // 1. В покое (idle overlay или превью) рисуем значок/GIF сразу
+        if (!animActive) {
+            drawCustomIcon(canvas);
+            return;
         }
-
-        // 2. Шейдерная волна разблокировки (масштабируется по effectDiameter)
-        if (!animActive) return;
 
         if (!bgShaderBound) {
             Bitmap dummy = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
@@ -862,11 +853,62 @@ private boolean animActive = false;
 
         canvas.drawRect(0f, 0f, (float) w, (float) h, paint);
 
+        // Рисуем кастомный значок/GIF поверх волны с плавным pop-fade, чтобы он не перекрывался шейдером
+        drawCustomIcon(canvas);
+
         if (animMode == MODE_EMOJI) {
             drawEmojiBurstParticles(canvas, progress);
         }
 
         postInvalidateOnAnimation();
+    }
+
+    private void drawCustomIcon(Canvas canvas) {
+        if (iconType == ICON_NONE || hideIdleIconDuringTouch || idleRevealAlpha <= 0.01f) return;
+        float iconR = iconDiameter * 0.45f * touchPopScale;
+        int alphaByte = Math.min(255, Math.max(0, Math.round(idleRevealAlpha * 255f)));
+
+        Paint activeBg = (iconType == ICON_GIF) ? gifBgPaint : symbolBgPaint;
+        int prevBgAlpha = activeBg.getAlpha();
+        int prevBorderAlpha = iconBorderPaint.getAlpha();
+
+        activeBg.setAlpha((prevBgAlpha * alphaByte) / 255);
+        iconBorderPaint.setAlpha((prevBorderAlpha * alphaByte) / 255);
+
+        canvas.drawCircle(centerX, centerY, iconR, activeBg);
+        canvas.drawCircle(centerX, centerY, iconR, iconBorderPaint);
+
+        activeBg.setAlpha(prevBgAlpha);
+        iconBorderPaint.setAlpha(prevBorderAlpha);
+
+        if (iconType == ICON_SYMBOL) {
+            int prevTextAlpha = iconTextPaint.getAlpha();
+            iconTextPaint.setAlpha(alphaByte);
+            int cpCount = customSymbol.codePointCount(0, customSymbol.length());
+            float sizeFactor = (cpCount <= 1) ? 1.15f : (cpCount == 2 ? 0.85f : 0.65f);
+            iconTextPaint.setTextSize(iconR * sizeFactor);
+            Paint.FontMetrics fm = iconTextPaint.getFontMetrics();
+            float textY = centerY - (fm.ascent + fm.descent) * 0.5f;
+            canvas.drawText(customSymbol, centerX, textY, iconTextPaint);
+            iconTextPaint.setAlpha(prevTextAlpha);
+        } else if (iconType == ICON_GIF && customDrawable != null) {
+            int half = Math.round(iconR * 0.96f);
+            int cxInt = Math.round(centerX);
+            int cyInt = Math.round(centerY);
+            int[] b = computeCroppedBounds(
+                cxInt, cyInt, half,
+                customDrawable.getIntrinsicWidth(), customDrawable.getIntrinsicHeight(),
+                iconCropScale, iconCropDx, iconCropDy
+            );
+            canvas.save();
+            clipPath.reset();
+            clipPath.addCircle(centerX, centerY, iconR * 0.97f, Path.Direction.CW);
+            canvas.clipPath(clipPath);
+            customDrawable.setAlpha(alphaByte);
+            customDrawable.setBounds(b[0], b[1], b[2], b[3]);
+            customDrawable.draw(canvas);
+            canvas.restore();
+        }
     }
 
     private void drawEmojiBurstParticles(Canvas canvas, float progress) {

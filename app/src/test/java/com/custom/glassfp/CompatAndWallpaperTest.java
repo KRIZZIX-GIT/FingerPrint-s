@@ -125,4 +125,44 @@ public class CompatAndWallpaperTest {
         // Square image -> exact square bounds
         assertArrayEquals(new int[]{400, 400, 600, 600}, LiquidDropView.computeCenterCropBounds(500, 500, 100, 500, 500));
     }
+
+    @Test
+    public void iconCropBoundsZoomAndPan() {
+        // Default zoom=1, offset=0 matches center-crop
+        int[] base = LiquidDropView.computeCroppedBounds(500, 500, 100, 500, 500, 1f, 0f, 0f);
+        assertArrayEquals(new int[]{400, 400, 600, 600}, base);
+
+        // 2x zoom doubles width & height around center (500,500) -> 400x400 -> [300,300,700,700]
+        int[] zoomed = LiquidDropView.computeCroppedBounds(500, 500, 100, 500, 500, 2f, 0f, 0f);
+        assertArrayEquals(new int[]{300, 300, 700, 700}, zoomed);
+
+        // Pan by (+0.25, -0.5) of box (200px) -> (+50, -100)
+        int[] panned = LiquidDropView.computeCroppedBounds(500, 500, 100, 500, 500, 2f, 0.25f, -0.5f);
+        assertArrayEquals(new int[]{350, 200, 750, 600}, panned);
+
+        // Clamping extreme / NaN values
+        assertEquals(IconCropDialog.MIN_ZOOM, IconCropDialog.clampZoom(0.1f), 0.001f);
+        assertEquals(IconCropDialog.MAX_ZOOM, IconCropDialog.clampZoom(10f), 0.001f);
+        assertEquals(1f, IconCropDialog.clampZoom(Float.NaN), 0.001f);
+        assertEquals(0f, IconCropDialog.clampNormOffset(Float.NaN), 0.001f);
+    }
+
+    @Test
+    public void bootReceiverPreservesExistingAccessibilityServices() {
+        String svc = BootReceiver.SERVICE_COMPONENT;
+        assertEquals(svc, BootReceiver.ensureServiceInEnabledList(null, svc));
+        assertEquals(svc, BootReceiver.ensureServiceInEnabledList("null", svc));
+        assertEquals(svc, BootReceiver.ensureServiceInEnabledList("", svc));
+
+        String existing = "com.app.one/.SvcOne:com.app.two/com.app.two.SvcTwo";
+        assertEquals(existing + ":" + svc, BootReceiver.ensureServiceInEnabledList(existing, svc));
+
+        // Already present (full form) -> unchanged
+        assertEquals(existing + ":" + svc,
+            BootReceiver.ensureServiceInEnabledList(existing + ":" + svc, svc));
+
+        // Already present (short form) -> not duplicated
+        String withShort = "com.app.one/.SvcOne:" + BootReceiver.SERVICE_COMPONENT_SHORT;
+        assertEquals(withShort, BootReceiver.ensureServiceInEnabledList(withShort, svc));
+    }
 }

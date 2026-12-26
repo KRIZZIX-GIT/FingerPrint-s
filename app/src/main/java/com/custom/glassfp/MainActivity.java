@@ -18,6 +18,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.PowerManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -53,6 +55,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SCREENSHOT = 102;
     private static final int REQ_PICK_GIF = 103;
     private static final String TG_URL = "https://t.me/petrovskiytechh";
+    private boolean pendingAutoWallpaperAfterStoragePerm = false;
 
     private int posX;
     private int posY;
@@ -158,6 +161,11 @@ public class MainActivity extends Activity {
         int initialSpeed = prefs.getInt("anim_speed_pct", 100);
         previewDropView.setAnimSpeedMultiplier(initialSpeed / 100f);
 
+        previewDropView.setIconCrop(
+            prefs.getFloat("icon_crop_scale", 1f),
+            prefs.getFloat("icon_crop_dx", 0f),
+            prefs.getFloat("icon_crop_dy", 0f)
+        );
         File gifFile = new File(getFilesDir(), "custom_fp_icon.gif");
         previewDropView.setCustomIcon(iconType, customSymbol, gifFile);
 
@@ -433,36 +441,7 @@ public class MainActivity extends Activity {
         });
 
         Button pickWpBtn = createPillButton(tr("Обои", "Wallpaper"), colSecondaryContainer, colOnSecondaryContainer, false);
-        pickWpBtn.setOnClickListener(v -> {
-            if (prefs.getBoolean("has_custom_wallpaper", false)) {
-                new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle(tr("Обои", "Wallpaper"))
-                    .setItems(new String[]{
-                        tr("Авто: обои экрана блокировки", "Auto: lockscreen wallpaper"),
-                        tr("Выбрать фото вручную", "Pick a photo manually")
-                    }, (d, which) -> {
-                        if (which == 0) {
-                            prefs.edit().putBoolean("has_custom_wallpaper", false).apply();
-                            refreshAutoWallpaper(true);
-                        } else {
-                            Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
-                            pick.setType("image/*");
-                            startActivityForResult(Intent.createChooser(pick, "Выбери обои локскрина"), REQ_PICK_WALLPAPER);
-                        }
-                    })
-                    .setNegativeButton(tr("Отмена", "Cancel"), null)
-                    .show();
-                return;
-            }
-            Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
-            pick.setType("image/*");
-            startActivityForResult(Intent.createChooser(pick, "Выбери обои локскрина"), REQ_PICK_WALLPAPER);
-        });
-        pickWpBtn.setOnLongClickListener(v -> {
-            prefs.edit().putBoolean("has_custom_wallpaper", false).apply();
-            refreshAutoWallpaper(true);
-            return true;
-        });
+        pickWpBtn.setOnClickListener(v -> showWallpaperChooserDialog());
 
         Button guideBtn = createPillButton(tr("Инструкция", "Guide"), colSecondaryContainer, colOnSecondaryContainer, false);
         guideBtn.setOnClickListener(v -> showInstructionDialog());
@@ -493,17 +472,8 @@ public class MainActivity extends Activity {
         enableBtn = createPillButton(tr("Включить службу", "Enable service"), colPrimary, colOnPrimary, true);
         enableBtn.setOnClickListener(v -> {
             savePrefs();
-            try {
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-            } catch (Exception e) {
-                try {
-                    startActivity(new Intent(Settings.ACTION_SETTINGS));
-                } catch (Exception ignored) {}
-            }
-            if (isAccessibilityServiceEnabled()) {
-                Toast.makeText(this, "Перевключите службу 'Fingerprint\'s' для обновления настроек", Toast.LENGTH_SHORT).show();
-            }
             updateServiceStatus();
+            showPostApplyGuidance(tr("Проверка и запуск службы", "Service & Setup Checklist"), true);
         });
 
         LinearLayout.LayoutParams r2Lp1 = new LinearLayout.LayoutParams(0, dp(36), 0.95f);
@@ -694,6 +664,7 @@ public class MainActivity extends Activity {
             boolean currentlyEnabled = fpSp.getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false);
             if (currentlyEnabled) {
                 fpSp.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false).apply();
+                PrefsHelper.mirrorCriticalToDeviceProtected(this);
                 refreshRootUi.run();
                 Toast.makeText(this, tr("Root-режим выключен", "Root mode disabled"), Toast.LENGTH_SHORT).show();
                 return;
@@ -706,6 +677,7 @@ public class MainActivity extends Activity {
                     btnRootMode.setEnabled(true);
                     if (res.hasRoot) {
                         fpSp.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, true).apply();
+                        PrefsHelper.mirrorCriticalToDeviceProtected(this);
                         refreshRootUi.run();
                         if (res.device != null) {
                             rootStatusText.setText(tr("Root: ", "Root: ") + res.device.shortLabel());
@@ -950,11 +922,16 @@ public class MainActivity extends Activity {
     }
 
     private void showIconPickerDialog() {
-        String[] options = new String[] {
-            tr("Стоковый отпечаток (чистый экран)", "Stock fingerprint (clean screen)"),
-            tr("Свой символ / Эмодзи", "Custom symbol / Emoji"),
-            tr("Своя GIF / Картинка из галереи", "Custom GIF / Image from gallery")
-        };
+        File existingIcon = new File(getFilesDir(), "custom_fp_icon.gif");
+        boolean hasSavedImg = existingIcon.exists() && existingIcon.length() > 0L;
+        List<String> optList = new ArrayList<>();
+        optList.add(tr("Стоковый отпечаток (чистый экран)", "Stock fingerprint (clean screen)"));
+        optList.add(tr("Свой символ / Эмодзи", "Custom symbol / Emoji"));
+        optList.add(tr("Своя GIF / Картинка из галереи", "Custom GIF / Image from gallery"));
+        if (hasSavedImg) {
+            optList.add(tr("Обрезать / масштабировать текущую картинку", "Crop / zoom current image"));
+        }
+        String[] options = optList.toArray(new String[0]);
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(tr("Значок сканера в оверлее", "Scanner icon in overlay"))
             .setItems(options, (dialog, which) -> {
@@ -974,9 +951,31 @@ public class MainActivity extends Activity {
                         Intent.createChooser(pick, tr("Выбери GIF или картинку", "Pick a GIF or image")),
                         REQ_PICK_GIF
                     );
+                } else if (which == 3 && hasSavedImg) {
+                    openIconCropper(existingIcon);
                 }
             })
             .show();
+    }
+
+    private void openIconCropper(File iconFile) {
+        float curScale = prefs.getFloat("icon_crop_scale", 1f);
+        float curDx = prefs.getFloat("icon_crop_dx", 0f);
+        float curDy = prefs.getFloat("icon_crop_dy", 0f);
+        IconCropDialog.show(this, iconFile, curScale, curDx, curDy, isRussianUi(), (scale, dx, dy) -> {
+            iconType = LiquidDropView.ICON_GIF;
+            prefs.edit()
+                .putFloat("icon_crop_scale", scale)
+                .putFloat("icon_crop_dx", dx)
+                .putFloat("icon_crop_dy", dy)
+                .putLong("icon_updated_ms", System.currentTimeMillis())
+                .apply();
+            previewDropView.setIconCrop(scale, dx, dy);
+            previewDropView.setCustomIcon(iconType, customSymbol, iconFile);
+            savePrefs();
+            previewDropView.triggerDrop(null);
+            showPostApplyGuidance(tr("Значок применён", "Icon applied"), false);
+        });
     }
 
     private void showSymbolInputDialog() {
@@ -987,7 +986,7 @@ public class MainActivity extends Activity {
         input.setSelection(input.getText().length());
 
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Введи символ или эмодзи")
+            .setTitle(tr("Введи символ или эмодзи", "Enter symbol or emoji"))
             .setView(input)
             .setPositiveButton(tr("Применить", "Apply"), (d, w) -> {
                 String val = input.getText().toString().trim();
@@ -996,7 +995,7 @@ public class MainActivity extends Activity {
                     iconType = LiquidDropView.ICON_SYMBOL;
                     previewDropView.setCustomIcon(iconType, customSymbol, null);
                     savePrefs();
-                    Toast.makeText(this, "Символ сохранён (перевключи службу)", Toast.LENGTH_SHORT).show();
+                    showPostApplyGuidance(tr("Символ сохранён", "Symbol saved"), false);
                 }
             })
             .setNegativeButton(tr("Отмена", "Cancel"), null)
@@ -1007,17 +1006,180 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         updateServiceStatus();
-        refreshAutoWallpaper(false);
+        if (pendingAutoWallpaperAfterStoragePerm && Environment.isExternalStorageManager()) {
+            pendingAutoWallpaperAfterStoragePerm = false;
+            refreshAutoWallpaper(true);
+        } else {
+            refreshAutoWallpaper(false);
+        }
+    }
+
+    private void showWallpaperChooserDialog() {
+        File saved = new File(getFilesDir(), WallpaperExtractor.SOURCE_FILE);
+        List<String> items = new ArrayList<>();
+        items.add(tr("Авто: взять обои с телефона", "Auto: grab wallpaper from phone"));
+        items.add(tr("Выбрать фото из галереи", "Pick photo from gallery"));
+        if (saved.exists()) {
+            items.add(tr("Обновить обои сейчас", "Refresh wallpaper now"));
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(tr("Источник обоев для анимации", "Wallpaper source for animation"))
+            .setItems(items.toArray(new String[0]), (d, which) -> {
+                if (which == 0) {
+                    prefs.edit().putBoolean("has_custom_wallpaper", false).apply();
+                    refreshAutoWallpaper(true);
+                } else if (which == 1) {
+                    Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);
+                    pick.setType("image/*");
+                    pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivityForResult(
+                        Intent.createChooser(pick, tr("Выбери обои локскрина", "Pick lockscreen wallpaper")),
+                        REQ_PICK_WALLPAPER
+                    );
+                } else if (which == 2) {
+                    prefs.edit().putBoolean("has_custom_wallpaper", false).apply();
+                    refreshAutoWallpaper(true);
+                }
+            })
+            .setNegativeButton(tr("Отмена", "Cancel"), null)
+            .show();
+    }
+
+    private void showAllFilesPermissionDialog() {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(tr("Нужен доступ для авто-обоев", "Permission needed for auto-wallpaper"))
+            .setMessage(tr(
+                "Чтобы приложение могло само брать обои экрана блокировки без рута, Android требует разрешение «Доступ ко всем файлам».\n\nНажмите «Открыть настройки», включите переключатель и вернитесь назад — обои подтянутся автоматически.",
+                "To read your lockscreen wallpaper automatically without root, Android requires 'All files access'.\n\nTap 'Open settings', enable the toggle, and return — the wallpaper will load automatically."
+            ))
+            .setPositiveButton(tr("Открыть настройки", "Open settings"), (d, w) -> {
+                pendingAutoWallpaperAfterStoragePerm = true;
+                try {
+                    Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                } catch (Throwable err) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    } catch (Throwable ignored) {}
+                }
+            })
+            .setNegativeButton(tr("Выбрать вручную", "Pick manually"), (d, w) -> {
+                Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("image/*");
+                startActivityForResult(
+                    Intent.createChooser(pick, tr("Выбери обои локскрина", "Pick lockscreen wallpaper")),
+                    REQ_PICK_WALLPAPER
+                );
+            })
+            .show();
+    }
+
+    private boolean isIgnoringBatteryOptimizations() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm == null || pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    /**
+     * Shows a clear, actionable popup telling the user exactly what step (if any) is still needed.
+     */
+    private void showPostApplyGuidance(String title, boolean alwaysShowChecklist) {
+        boolean a11yOk = isAccessibilityServiceEnabled();
+        boolean batteryOk = isIgnoringBatteryOptimizations();
+        boolean overlayOk = Settings.canDrawOverlays(this);
+        boolean rootOn = WallpaperExtractor.rootModeEnabled(this);
+
+        if (!a11yOk) {
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(title)
+                .setMessage(tr(
+                    "Шаг 1: Включите службу «Fingerprint's» в Спецвозможностях.\n\nЕсли переключатель серый (Android 13–16): откройте Настройки → Приложения → Fingerprint's → меню (⋮) в правом верхнем углу → «Разрешить ограниченные настройки», затем вернитесь в Спецвозможности.",
+                    "Step 1: Enable 'Fingerprint's' in Accessibility settings.\n\nIf greyed out on Android 13–16: open Settings → Apps → Fingerprint's → top-right menu (⋮) → 'Allow restricted settings', then return to Accessibility."
+                ))
+                .setPositiveButton(tr("Открыть Спецвозможности", "Open Accessibility"), (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    } catch (Throwable ignored) {
+                        try { startActivity(new Intent(Settings.ACTION_SETTINGS)); } catch (Throwable ignored2) {}
+                    }
+                })
+                .setNegativeButton(tr("Позже", "Later"), null)
+                .show();
+            return;
+        }
+
+        if (!batteryOk && alwaysShowChecklist) {
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(title)
+                .setMessage(tr(
+                    "Служба активна! Для надёжной работы после перезагрузки и на One UI / HyperOS / Nothing OS рекомендуем отключить оптимизацию батареи («Без ограничений»).",
+                    "Service is active! For reliable auto-start after reboot (and on One UI / HyperOS / Nothing OS), we recommend disabling battery optimization ('Unrestricted')."
+                ))
+                .setPositiveButton(tr("Отключить ограничение", "Disable optimization"), (d, w) -> {
+                    try {
+                        Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Throwable err) {
+                        try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); } catch (Throwable ignored) {}
+                    }
+                })
+                .setNeutralButton(tr("Пропустить", "Skip"), null)
+                .show();
+            return;
+        }
+
+        if (!overlayOk && alwaysShowChecklist) {
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(title)
+                .setMessage(tr(
+                    "Служба и автозапуск готовы! Дополнительно можно выдать «Поверх других окон» — это резервный слой оверлея для прошивок One UI / HyperOS.",
+                    "Service & auto-start ready! Optionally grant 'Display over other apps' as a fallback overlay layer for One UI / HyperOS."
+                ))
+                .setPositiveButton(tr("Открыть разрешение", "Open permission"), (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                    } catch (Throwable ignored) {}
+                })
+                .setNegativeButton(tr("Готово", "Done"), null)
+                .show();
+            return;
+        }
+
+        String romHint = "";
+        DeviceCompatProfile.RomFamily rf = DeviceCompatProfile.get().rom;
+        if (!rootOn && (rf == DeviceCompatProfile.RomFamily.ONE_UI || rf == DeviceCompatProfile.RomFamily.HYPEROS_MIUI
+            || rf == DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS)) {
+            romHint = tr(
+                "\n\nСовет для вашей прошивки: включите «Автозапуск» приложения в настройках батареи, чтобы система не выгружала его после перезагрузки.",
+                "\n\nTip for your ROM: enable 'Autostart' in battery settings so the system keeps the service alive after reboot."
+            );
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title)
+            .setMessage(tr(
+                "Всё готово! Настройки применены сразу (перезапускать службу не нужно).\n\nЗаблокируйте экран и приложите палец к сканеру для проверки.",
+                "All set! Changes apply immediately (no need to restart the service).\n\nLock your screen and unlock with your fingerprint to test."
+            ) + romHint)
+            .setPositiveButton(tr("Отлично", "Got it"), null)
+            .show();
     }
 
     /** Auto-extracts the lockscreen wallpaper for the preview unless the user picked a manual photo. */
-    private void refreshAutoWallpaper(boolean showToast) {
+    private void refreshAutoWallpaper(boolean userInitiated) {
         if (prefs.getBoolean("has_custom_wallpaper", false)) return;
         final boolean allowRoot = WallpaperExtractor.rootModeEnabled(this);
         bgExecutor.execute(() -> {
             try {
                 Bitmap bmp = WallpaperExtractor.extractAndSave(this, allowRoot);
-                if (bmp == null) {
+                if (bmp == null && !userInitiated) {
                     File saved = new File(getFilesDir(), WallpaperExtractor.SOURCE_FILE);
                     if (saved.exists()) {
                         int[] sz = WallpaperExtractor.screenSize(this);
@@ -1025,9 +1187,17 @@ public class MainActivity extends Activity {
                     }
                 }
                 if (bmp == null) {
-                    if (showToast) mainHandler.post(() -> Toast.makeText(MainActivity.this,
-                        tr("Не удалось получить обои автоматически", "Could not read wallpaper automatically"),
-                        Toast.LENGTH_SHORT).show());
+                    if (userInitiated) {
+                        mainHandler.post(() -> {
+                            if (!allowRoot && !Environment.isExternalStorageManager()) {
+                                showAllFilesPermissionDialog();
+                            } else {
+                                Toast.makeText(MainActivity.this,
+                                    tr("Не удалось получить обои автоматически", "Could not read wallpaper automatically"),
+                                    Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
                     return;
                 }
                 final Bitmap ready = bmp;
@@ -1035,9 +1205,11 @@ public class MainActivity extends Activity {
                 mainHandler.post(() -> {
                     bgView.setImageBitmap(ready);
                     previewDropView.setBackground(ready, sz[0], sz[1], 0f, 0f);
-                    if (showToast) Toast.makeText(MainActivity.this,
-                        tr("Используются обои экрана блокировки", "Using lockscreen wallpaper"),
-                        Toast.LENGTH_SHORT).show();
+                    if (userInitiated) {
+                        Toast.makeText(MainActivity.this,
+                            tr("Обои экрана блокировки подтянуты!", "Lockscreen wallpaper loaded!"),
+                            Toast.LENGTH_SHORT).show();
+                    }
                 });
             } catch (Throwable ignored) {}
         });
@@ -1224,11 +1396,17 @@ public class MainActivity extends Activity {
                 }
                 mainHandler.post(() -> {
                     iconType = LiquidDropView.ICON_GIF;
+                    prefs.edit()
+                        .putFloat("icon_crop_scale", 1f)
+                        .putFloat("icon_crop_dx", 0f)
+                        .putFloat("icon_crop_dy", 0f)
+                        .putLong("icon_updated_ms", System.currentTimeMillis())
+                        .apply();
+                    previewDropView.setIconCrop(1f, 0f, 0f);
                     boolean ok = previewDropView.setCustomIcon(iconType, customSymbol, outFile);
                     if (ok) {
                         savePrefs();
-                        previewDropView.triggerDrop(null);
-                        Toast.makeText(this, tr("Значок применён!", "Icon applied!"), Toast.LENGTH_SHORT).show();
+                        openIconCropper(outFile);
                     } else {
                         iconType = LiquidDropView.ICON_NONE;
                         previewDropView.setCustomIcon(iconType, customSymbol, null);
@@ -1452,7 +1630,9 @@ public class MainActivity extends Activity {
             .putInt("icon_type", iconType)
             .putString("custom_symbol", customSymbol)
             .putString("emoji_burst_set", emojiBurstSet)
+            .putLong("icon_updated_ms", System.currentTimeMillis())
             .apply();
+        PrefsHelper.mirrorCriticalToDeviceProtected(this);
     }
 
 

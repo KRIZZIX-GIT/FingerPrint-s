@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -55,6 +56,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private CameraManager camMgr;
 
     private LiquidDropView dropView;
+    private LiquidDropView iconOverlayView;
+    private boolean iconOverlayAttached = false;
     private View touchWatcher;
     private RootTouchMonitor rootTouchMonitor;
     private DeviceCompatProfile compatProfile = null;
@@ -135,9 +138,12 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                             scannerTouched = true;
                             lastTouchMs = prevTouchTime;
                             onLockscreenTouch();
+                        } else {
+                            syncIconOverlay();
                         }
                     } else {
                         unmountTouchWatcher();
+                        unmountIconOverlay();
                         syncRootMonitor();
                         destroyOverlay("screen-on-unlocked");
                     }
@@ -148,6 +154,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     resetState(true);
                     uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
                     unmountTouchWatcher();
+                    unmountIconOverlay();
                     destroyOverlay("screen-off");
                     // isKeyguardLocked() can still report false for a short time right after
                     // screen off, so don't gate the root monitor on it here. SCREEN_ON / unlock
@@ -162,6 +169,14 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     break;
                 case Intent.ACTION_USER_PRESENT:
                     onUnlocked();
+                    break;
+                case Intent.ACTION_USER_UNLOCKED:
+                    Log.i(ROOT_TAG, "ACTION_USER_UNLOCKED: reloading prefs, wallpaper & overlays");
+                    registerPrefsListener();
+                    loadWallpaperFromDisk();
+                    syncWallpaper();
+                    syncRootMonitor();
+                    syncIconOverlay();
                     break;
             }
         }
@@ -198,6 +213,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_USER_PRESENT);
+        filter.addAction(Intent.ACTION_USER_UNLOCKED);
         filter.addAction(Intent.ACTION_WALLPAPER_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
@@ -211,22 +227,40 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         compatProfile = DeviceCompatProfile.get();
         compatProfile.log();
         Log.i(ROOT_TAG, "service connected: rootMode=" + isRootModeEnabled()
-            + " unlockFallback=" + getSharedPreferences("fp_prefs", MODE_PRIVATE).getBoolean(PREF_UNLOCK_FALLBACK, true));
+            + " unlockFallback=" + PrefsHelper.getPrefs(this).getBoolean(PREF_UNLOCK_FALLBACK, true));
 
         rootTouchMonitor = new RootTouchMonitor(this, wm, this::onRootTouchDown);
-        SharedPreferences sp = getSharedPreferences("fp_prefs", MODE_PRIVATE);
-        prefListener = (sharedPreferences, key) -> {
-            if (PREF_ROOT_MODE.equals(key)) {
-                uiHandler.post(this::syncRootMonitor);
-            }
-        };
-        sp.registerOnSharedPreferenceChangeListener(prefListener);
+        registerPrefsListener();
 
         resetState(isLocked());
         if (prevLocked) {
             mountTouchWatcher();
         }
         syncRootMonitor();
+        syncIconOverlay();
+    }
+
+    private void registerPrefsListener() {
+        try {
+            SharedPreferences sp = PrefsHelper.getPrefs(this);
+            if (prefListener != null) {
+                try { sp.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (Throwable ignored) {}
+            }
+            prefListener = (sharedPreferences, key) -> {
+                if (PREF_ROOT_MODE.equals(key)) {
+                    uiHandler.post(this::syncRootMonitor);
+                } else if ("icon_type".equals(key) || "custom_symbol".equals(key)
+                    || "pos_x".equals(key) || "pos_y".equals(key) || "icon_size".equals(key)
+                    || "icon_crop_scale".equals(key) || "icon_crop_dx".equals(key)
+                    || "icon_crop_dy".equals(key) || "icon_updated_ms".equals(key)) {
+                    uiHandler.post(() -> {
+                        unmountIconOverlay();
+                        syncIconOverlay();
+                    });
+                }
+            };
+            sp.registerOnSharedPreferenceChangeListener(prefListener);
+        } catch (Throwable ignored) {}
     }
 
     private boolean isScreenOn() {
@@ -238,7 +272,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     }
 
     private boolean isRootModeEnabled() {
-        return getSharedPreferences("fp_prefs", MODE_PRIVATE).getBoolean(PREF_ROOT_MODE, false);
+        return PrefsHelper.getPrefs(this).getBoolean(PREF_ROOT_MODE, false);
     }
 
     private void syncRootMonitor() {
@@ -251,7 +285,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     }
 
     private void onRootTouchDown(float screenX, float screenY) {
-        SharedPreferences sp = getSharedPreferences("fp_prefs", MODE_PRIVATE);
+        SharedPreferences sp = PrefsHelper.getPrefs(this);
         int cx = sp.getInt("pos_x", 540);
         int cy = sp.getInt("pos_y", 1750);
         int legacySize = sp.getInt("size", 260);
@@ -284,7 +318,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     }
 
     private boolean isPointNearScanner(float x, float y) {
-        SharedPreferences sp = getSharedPreferences("fp_prefs", MODE_PRIVATE);
+        SharedPreferences sp = PrefsHelper.getPrefs(this);
         int cx = sp.getInt("pos_x", 540);
         int cy = sp.getInt("pos_y", 1750);
         int legacySize = sp.getInt("size", 260);
@@ -370,6 +404,98 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
     }
 
+    private void syncIconOverlay() {
+        if (!isLocked() || !isScreenOn() || blockedByNonFp || animActive) {
+            unmountIconOverlay();
+            return;
+        }
+        SharedPreferences sp = PrefsHelper.getPrefs(this);
+        int iconType = sp.getInt("icon_type", LiquidDropView.ICON_NONE);
+        if (iconType == LiquidDropView.ICON_NONE) {
+            unmountIconOverlay();
+            return;
+        }
+        if (iconOverlayAttached && iconOverlayView != null) {
+            return;
+        }
+        mountIconOverlay(sp, iconType);
+    }
+
+    private void mountIconOverlay(SharedPreferences sp, int iconType) {
+        unmountIconOverlay();
+        try {
+            int cx = sp.getInt("pos_x", 540);
+            int cy = sp.getInt("pos_y", 1750);
+            int legacySize = sp.getInt("size", 260);
+            int iconSize = sp.getInt("icon_size", legacySize);
+            String symbol = sp.getString("custom_symbol", "FP");
+            float cropScale = sp.getFloat("icon_crop_scale", 1f);
+            float cropDx = sp.getFloat("icon_crop_dx", 0f);
+            float cropDy = sp.getFloat("icon_crop_dy", 0f);
+
+            int box = Math.max(64, Math.round(iconSize * 1.15f));
+            int left = cx - box / 2;
+            int top = cy - box / 2;
+
+            LiquidDropView view = new LiquidDropView(this);
+            view.setPreviewMode(false);
+            view.setGeometry(box / 2f, box / 2f, iconSize, iconSize);
+            view.setIconCrop(cropScale, cropDx, cropDy);
+            File gifFile = PrefsHelper.isUserUnlocked(this) ? new File(getFilesDir(), "custom_fp_icon.gif") : null;
+            boolean ok = view.setCustomIcon(iconType, symbol, gifFile);
+            if (!ok) {
+                return;
+            }
+            view.refreshThemeColors();
+
+            WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                box,
+                box,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS |
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                PixelFormat.TRANSLUCENT
+            );
+            params.gravity = Gravity.TOP | Gravity.START;
+            params.x = left;
+            params.y = top;
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+
+            try {
+                wm.addView(view, params);
+                iconOverlayView = view;
+                iconOverlayAttached = true;
+                Log.i(ROOT_TAG, "iconOverlay attached (a11y) type=" + iconType + " at (" + cx + "," + cy + ") size=" + iconSize);
+            } catch (Throwable firstErr) {
+                if (Settings.canDrawOverlays(this)) {
+                    params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+                    wm.addView(view, params);
+                    iconOverlayView = view;
+                    iconOverlayAttached = true;
+                    Log.i(ROOT_TAG, "iconOverlay attached (app-overlay) type=" + iconType + " at (" + cx + "," + cy + ")");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(ROOT_TAG, "mountIconOverlay failed: " + t.getMessage());
+            iconOverlayView = null;
+            iconOverlayAttached = false;
+        }
+    }
+
+    private void unmountIconOverlay() {
+        if (iconOverlayView != null) {
+            if (iconOverlayAttached) {
+                try { wm.removeViewImmediate(iconOverlayView); } catch (Throwable ignored) {}
+            }
+            iconOverlayView = null;
+            iconOverlayAttached = false;
+        }
+    }
+
     private void onLockscreenTouch() {
         long now = SystemClock.uptimeMillis();
         if (!isScreenOn() || !isLocked() || blockedByNonFp) {
@@ -398,6 +524,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         unlockHandled = true;
         prevLocked = false;
         unmountTouchWatcher();
+        unmountIconOverlay();
         if (rootTouchMonitor != null) {
             rootTouchMonitor.stop();
         }
@@ -422,7 +549,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         long now = SystemClock.uptimeMillis();
         boolean recentTouch = scannerTouched || (lastTouchMs > 0L && (now - lastTouchMs) <= TOUCH_VALID_WINDOW_MS);
-        SharedPreferences sp = getSharedPreferences("fp_prefs", MODE_PRIVATE);
+        SharedPreferences sp = PrefsHelper.getPrefs(this);
         // Default true everywhere; on Android 14-16 strict UDFPS profiles the fallback is essential
         // for non-root users because the UDFPS overlay swallows the initial touch.
         boolean unlockFallback = sp.getBoolean(PREF_UNLOCK_FALLBACK, true)
@@ -528,6 +655,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             }
             Log.i(ROOT_TAG, "blocked by camera: type=" + type + " pkg=" + pkg + " cls=" + cls);
             blockedByNonFp = true;
+            unmountIconOverlay();
             if (animActive) destroyOverlay("camera");
             return;
         }
@@ -552,6 +680,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             Log.i(ROOT_TAG, "blocked by PIN/password/pattern input: type=" + type
                 + " pkg=" + pkg + " cls=" + cls + " desc=" + desc);
             blockedByNonFp = true;
+            unmountIconOverlay();
             if (animActive) destroyOverlay("credential-input");
         }
     }
@@ -575,6 +704,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             }
             if (touchWatcher == null && !animActive) {
                 mountTouchWatcher();
+            }
+            if (!iconOverlayAttached && !animActive) {
+                syncIconOverlay();
             }
 
             int type = event.getEventType();
@@ -621,13 +753,14 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         lastAnimMs = SystemClock.uptimeMillis();
         animActive = true;
+        unmountIconOverlay();
 
         if (isAttached && dropView != null) {
             dropView.triggerDrop(this::onAnimationDone);
             return;
         }
 
-        SharedPreferences prefs = getSharedPreferences("fp_prefs", MODE_PRIVATE);
+        SharedPreferences prefs = PrefsHelper.getPrefs(this);
         int scannerType = prefs.getInt("scanner_type", profile().defaultScannerType());
         int speedPct = Math.max(50, Math.min(200, prefs.getInt("anim_speed_pct", 100)));
         float baseSpeed = speedPct / 100f;
@@ -667,7 +800,12 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         dropView.setAnimSpeedMultiplier(speed);
         dropView.setGeometry(localCx, localCy, iconSize, effectSize);
 
-        File gifFile = new File(getFilesDir(), "custom_fp_icon.gif");
+        dropView.setIconCrop(
+            prefs.getFloat("icon_crop_scale", 1f),
+            prefs.getFloat("icon_crop_dx", 0f),
+            prefs.getFloat("icon_crop_dy", 0f)
+        );
+        File gifFile = PrefsHelper.isUserUnlocked(this) ? new File(getFilesDir(), "custom_fp_icon.gif") : null;
         dropView.setCustomIcon(iconType, symbol, gifFile);
         dropView.refreshThemeColors();
 
@@ -731,6 +869,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
         if (!isLocked()) {
             unmountTouchWatcher();
+            unmountIconOverlay();
         }
         if (dropView != null) {
             dropView.cancelRevealAnimation();
@@ -743,9 +882,13 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             dropParams = null;
             isAttached = false;
         }
+        if (isLocked() && isScreenOn() && !blockedByNonFp) {
+            syncIconOverlay();
+        }
     }
 
     private void loadWallpaperFromDisk() {
+        if (!PrefsHelper.isUserUnlocked(this)) return;
         bgPool.execute(() -> {
             try {
                 File wpFile = new File(getFilesDir(), "wallpaper_source.png");
@@ -835,8 +978,18 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (iconOverlayAttached) {
+            unmountIconOverlay();
+            syncIconOverlay();
+        }
+    }
+
+    @Override
     public boolean onUnbind(Intent intent) {
         unmountTouchWatcher();
+        unmountIconOverlay();
         if (rootTouchMonitor != null) {
             rootTouchMonitor.stop();
         }
@@ -850,12 +1003,13 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         uiHandler.removeCallbacksAndMessages(null);
         bgPool.shutdown();
         unmountTouchWatcher();
+        unmountIconOverlay();
         if (rootTouchMonitor != null) {
             rootTouchMonitor.stop();
         }
         if (prefListener != null) {
             try {
-                getSharedPreferences("fp_prefs", MODE_PRIVATE)
+                PrefsHelper.getPrefs(this)
                     .unregisterOnSharedPreferenceChangeListener(prefListener);
             } catch (Throwable ignored) {}
         }
