@@ -213,4 +213,29 @@ public class CompatAndWallpaperTest {
             assertTrue(p.matchesFingerprintKeyword("fingerprint"));
         }
     }
+
+    @Test
+    public void failedFingerprintMessagesNeverBlockOverlay() {
+        assertTrue(TouchDetectorOverlayService.isFailedFingerprintMessage("TextView", "", "Fingerprint not recognized"));
+        assertTrue(TouchDetectorOverlayService.isFailedFingerprintMessage("KeyguardIndicationTextView", "Try again", ""));
+        assertTrue(TouchDetectorOverlayService.isFailedFingerprintMessage("", "", "Отпечаток не распознан"));
+        assertTrue(TouchDetectorOverlayService.isFailedFingerprintMessage("", "Попробуйте еще раз", ""));
+        assertTrue(TouchDetectorOverlayService.isFailedFingerprintMessage("", "", "Finger moved too fast"));
+        assertFalse(TouchDetectorOverlayService.isFailedFingerprintMessage("NumPadKey", "digit 5", "5"));
+
+        // Ensure failed fingerprint views also don't trip isCredentialClick
+        assertFalse(TouchDetectorOverlayService.isCredentialClick("KeyguardIndicationTextView", "Fingerprint not recognized"));
+        assertFalse(TouchDetectorOverlayService.isCredentialClick("TextView", "Отпечаток не распознан"));
+    }
+
+    @Test
+    public void precisionCoordClampingAndCenterX() {
+        assertEquals(540, MainActivity.centerXForScreen(1080));
+        assertEquals(720, MainActivity.centerXForScreen(1440));
+        assertEquals(0, MainActivity.centerXForScreen(-10));
+
+        assertEquals(0, MainActivity.clampCoord(-5, 0, 1080));
+        assertEquals(1080, MainActivity.clampCoord(1200, 0, 1080));
+        assertEquals(555, MainActivity.clampCoord(555, 0, 1080));
+    }
 }

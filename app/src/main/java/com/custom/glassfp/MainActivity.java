@@ -62,6 +62,8 @@ public class MainActivity extends Activity {
     private Button btnOptView;
     private TextView rootStatusView;
     private Button btnRootModeView;
+    private TextView posXValueText;
+    private TextView posYValueText;
 
     private int posX;
     private int posY;
@@ -208,10 +210,12 @@ public class MainActivity extends Activity {
                     return false;
                 case MotionEvent.ACTION_MOVE:
                     if (isDragging) {
-                        posX = (int) event.getX();
-                        posY = (int) event.getY();
+                        int[] sz = WallpaperExtractor.screenSize(this);
+                        posX = clampCoord((int) event.getX(), 0, sz[0]);
+                        posY = clampCoord((int) event.getY(), 0, sz[1]);
                         previewDropView.setGeometry(posX, posY, iconSize, effectSize);
                         targetRing.invalidate();
+                        updatePrecisionReadouts();
                         return true;
                     }
                     return false;
@@ -389,8 +393,19 @@ public class MainActivity extends Activity {
         iconSizeValueText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         iconSizeValueText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
 
+        iconSliderHeader.setGravity(Gravity.CENTER_VERTICAL);
         iconSliderHeader.addView(iconSizeTitle);
+        Button sizeMinusBtn = createTinyStepButton("−");
+        Button sizePlusBtn = createTinyStepButton("+");
+        attachAutoRepeat(sizeMinusBtn, step -> adjustIconSize(-step), this::savePrefs);
+        attachAutoRepeat(sizePlusBtn, step -> adjustIconSize(step), this::savePrefs);
+        LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(dp(28), dp(24));
+        smLp.rightMargin = dp(6);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(28), dp(24));
+        spLp.leftMargin = dp(6);
+        iconSliderHeader.addView(sizeMinusBtn, smLp);
         iconSliderHeader.addView(iconSizeValueText);
+        iconSliderHeader.addView(sizePlusBtn, spLp);
         topCard.addView(iconSliderHeader);
 
         iconSizeSlider = new SeekBar(this);
@@ -418,6 +433,63 @@ public class MainActivity extends Activity {
         isLp.topMargin = dp(2);
         isLp.bottomMargin = dp(6);
         topCard.addView(iconSizeSlider, isLp);
+
+        // Точная калибровка X / Y по пикселям + кнопка «Центр X»
+        LinearLayout xyRow = new LinearLayout(this);
+        xyRow.setOrientation(LinearLayout.HORIZONTAL);
+        xyRow.setGravity(Gravity.CENTER_VERTICAL);
+        xyRow.setPadding(0, dp(2), 0, dp(6));
+
+        Button xMinus = createTinyStepButton("−");
+        posXValueText = new TextView(this);
+        posXValueText.setText("X:" + posX);
+        posXValueText.setTextColor(colPrimary);
+        posXValueText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        posXValueText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        posXValueText.setGravity(Gravity.CENTER);
+        posXValueText.setMinWidth(dp(48));
+        Button xPlus = createTinyStepButton("+");
+        Button xCenter = createTinyStepButton("⌖");
+        xCenter.setContentDescription(tr("Центр X", "Center X"));
+
+        Button yMinus = createTinyStepButton("−");
+        posYValueText = new TextView(this);
+        posYValueText.setText("Y:" + posY);
+        posYValueText.setTextColor(colPrimary);
+        posYValueText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        posYValueText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        posYValueText.setGravity(Gravity.CENTER);
+        posYValueText.setMinWidth(dp(54));
+        Button yPlus = createTinyStepButton("+");
+
+        attachAutoRepeat(xMinus, step -> adjustPos(-step, 0), this::savePrefs);
+        attachAutoRepeat(xPlus, step -> adjustPos(step, 0), this::savePrefs);
+        xCenter.setOnClickListener(v -> {
+            int[] sz = WallpaperExtractor.screenSize(this);
+            posX = centerXForScreen(sz[0]);
+            previewDropView.setGeometry(posX, posY, iconSize, effectSize);
+            targetRing.invalidate();
+            updatePrecisionReadouts();
+            savePrefs();
+            Toast.makeText(this, tr("Центр X: ", "Center X: ") + posX + " px", Toast.LENGTH_SHORT).show();
+        });
+        attachAutoRepeat(yMinus, step -> adjustPos(0, -step), this::savePrefs);
+        attachAutoRepeat(yPlus, step -> adjustPos(0, step), this::savePrefs);
+
+        LinearLayout.LayoutParams btnTiny = new LinearLayout.LayoutParams(dp(28), dp(26));
+        LinearLayout.LayoutParams btnCenterLp = new LinearLayout.LayoutParams(dp(30), dp(26));
+        btnCenterLp.leftMargin = dp(4);
+        btnCenterLp.rightMargin = dp(10);
+        LinearLayout.LayoutParams lblLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+
+        xyRow.addView(xMinus, btnTiny);
+        xyRow.addView(posXValueText, lblLp);
+        xyRow.addView(xPlus, btnTiny);
+        xyRow.addView(xCenter, btnCenterLp);
+        xyRow.addView(yMinus, btnTiny);
+        xyRow.addView(posYValueText, lblLp);
+        xyRow.addView(yPlus, btnTiny);
+        topCard.addView(xyRow);
 
         // Ползунок 2: Размер эффекта волны
         LinearLayout effectSliderHeader = new LinearLayout(this);
@@ -821,6 +893,108 @@ public class MainActivity extends Activity {
         updateProfileBadge();
     }
 
+    // ==================== Precision X / Y / Size Calibration ====================
+
+    static int clampCoord(int val, int min, int max) {
+        if (max < min) return min;
+        return Math.max(min, Math.min(max, val));
+    }
+
+    static int centerXForScreen(int screenWidth) {
+        return Math.max(0, screenWidth / 2);
+    }
+
+    private Button createTinyStepButton(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTextColor(colOnSecondaryContainer);
+        b.setBackground(createRoundedBg(colSecondaryContainer, dp(10), 0, 0));
+        b.setPadding(0, 0, 0, 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setGravity(Gravity.CENTER);
+        b.setStateListAnimator(null);
+        return b;
+    }
+
+    private interface StepConsumer {
+        void accept(int stepPx);
+    }
+
+    private void attachAutoRepeat(View btn, StepConsumer onStep, Runnable onRelease) {
+        final boolean[] holding = new boolean[]{false};
+        final int[] ticks = new int[]{0};
+        final Runnable repeat = new Runnable() {
+            @Override
+            public void run() {
+                if (!holding[0]) return;
+                ticks[0]++;
+                int step = (ticks[0] > 30) ? 6 : (ticks[0] > 12 ? 3 : 1);
+                onStep.accept(step);
+                mainHandler.postDelayed(this, 45L);
+            }
+        };
+        btn.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    v.setPressed(true);
+                    holding[0] = true;
+                    ticks[0] = 0;
+                    onStep.accept(1);
+                    mainHandler.removeCallbacks(repeat);
+                    mainHandler.postDelayed(repeat, 350L);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    v.setPressed(false);
+                    if (holding[0]) {
+                        holding[0] = false;
+                        mainHandler.removeCallbacks(repeat);
+                        if (onRelease != null) onRelease.run();
+                    }
+                    return true;
+            }
+            return false;
+        });
+    }
+
+    private void adjustPos(int dx, int dy) {
+        int[] sz = WallpaperExtractor.screenSize(this);
+        posX = clampCoord(posX + dx, 0, sz[0]);
+        posY = clampCoord(posY + dy, 0, sz[1]);
+        previewDropView.setGeometry(posX, posY, iconSize, effectSize);
+        targetRing.invalidate();
+        updatePrecisionReadouts();
+    }
+
+    private void adjustIconSize(int delta) {
+        iconSize = clampCoord(iconSize + delta, 150, 500);
+        if (iconSizeSlider != null) {
+            iconSizeSlider.setProgress(Math.max(0, Math.min(350, iconSize - 150)));
+        }
+        if (iconSizeValueText != null) {
+            iconSizeValueText.setText(iconSize + " px");
+        }
+        previewDropView.setGeometry(posX, posY, iconSize, effectSize);
+        targetRing.invalidate();
+    }
+
+    private void updatePrecisionReadouts() {
+        if (posXValueText != null) posXValueText.setText("X:" + posX);
+        if (posYValueText != null) posYValueText.setText("Y:" + posY);
+    }
+
+    private void openAppInfoSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName())));
+        } catch (Throwable ignored) {}
+    }
+
     // ==================== First-Launch Onboarding Wizard ====================
 
     private void showSetupWizard() {
@@ -829,7 +1003,7 @@ public class MainActivity extends Activity {
 
     private void showWizardStep1Root() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(tr("Шаг 1 из 2 • Режим работы", "Step 1 of 2 • Mode"))
+            .setTitle(tr("Шаг 1 из 3 • Режим работы", "Step 1 of 3 • Mode"))
             .setMessage(tr(
                 "Есть ли на телефоне Root (Magisk / KernelSU)?\n\n"
                     + "• Да, есть Root — максимальная точность: чтение тачскрина напрямую из ядра, авто-обои без лишних разрешений и автовосстановление после перезагрузки.\n\n"
@@ -884,7 +1058,7 @@ public class MainActivity extends Activity {
         String detectedLine = auto.displayName(isRussianUi())
             + " • Android " + Build.VERSION.RELEASE + " (API " + auto.sdkInt + ")";
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(tr("Шаг 2 из 2 • Прошивка", "Step 2 of 2 • ROM"))
+            .setTitle(tr("Шаг 2 из 3 • Прошивка", "Step 2 of 3 • ROM"))
             .setMessage(tr("Обнаружено:\n", "Detected:\n")
                 + detectedLine + "\n\n"
                 + auto.shortSummary(isRussianUi()) + "\n\n"
@@ -940,9 +1114,34 @@ public class MainActivity extends Activity {
             tr("Профиль: ", "Profile: ") + resolved.displayName(isRussianUi()),
             Toast.LENGTH_SHORT).show();
 
-        if (completingWizard && !isAccessibilityServiceEnabled()) {
-            showPostApplyGuidance(tr("Завершение настройки", "Finish setup"), true);
+        if (completingWizard) {
+            showWizardStep3Accessibility();
         }
+    }
+
+    private void showWizardStep3Accessibility() {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(tr("Шаг 3 из 3 • Включение службы", "Step 3 of 3 • Enable Service"))
+            .setMessage(tr(
+                "Если Android блокирует включение службы в Спецвозможностях (кнопка серая):\n\n"
+                    + "1. Нажмите «О приложении (⋮)» ниже.\n"
+                    + "2. Нажмите три точки (⋮) в правом верхнем углу экрана.\n"
+                    + "3. Выберите «Разрешить ограниченные настройки» и подтвердите отпечатком/PIN.\n"
+                    + "4. Вернитесь и включите «Fingerprint's» в Спецвозможностях.",
+                "If Android blocks enabling the Accessibility service (toggle is greyed out):\n\n"
+                    + "1. Tap 'App Info (⋮)' below.\n"
+                    + "2. Tap the three dots (⋮) in the top-right corner.\n"
+                    + "3. Choose 'Allow restricted settings' and confirm with fingerprint/PIN.\n"
+                    + "4. Return and enable 'Fingerprint's' in Accessibility."
+            ))
+            .setPositiveButton(tr("Спецвозможности", "Accessibility"), (d, w) -> {
+                try {
+                    startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                } catch (Throwable ignored) {}
+            })
+            .setNeutralButton(tr("О приложении (⋮)", "App Info (⋮)"), (d, w) -> openAppInfoSettings())
+            .setNegativeButton(tr("Готово", "Done"), null)
+            .show();
     }
 
     // ==================== Settings Dialog (⚙) ====================
@@ -974,6 +1173,9 @@ public class MainActivity extends Activity {
         actions.add(tr("Определить прошивку автоматически заново", "Re-detect ROM automatically"));
         actions.add(tr("Запустить мастер настройки заново", "Re-run Setup Wizard"));
         actions.add(tr("Проверить разрешения и автозапуск", "Check permissions & autostart"));
+        if (!a11yOk) {
+            actions.add(tr("О приложении (3 точки ⋮ → ограниченные настройки)", "App Info (3 dots ⋮ → restricted settings)"));
+        }
         if (active.rom == DeviceCompatProfile.RomFamily.HYPEROS_MIUI
             || active.rom == DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS) {
             actions.add(tr("Открыть Автозапуск прошивки (OEM)", "Open ROM Autostart settings (OEM)"));
@@ -1017,6 +1219,12 @@ public class MainActivity extends Activity {
                 } else if (which == 4) {
                     showPostApplyGuidance(tr("Разрешения и автозапуск", "Permissions & Autostart"), true);
                 } else if (which == 5) {
+                    if (!a11yOk) {
+                        openAppInfoSettings();
+                    } else {
+                        tryOpenOemAutostart(active.rom);
+                    }
+                } else if (which == 6) {
                     tryOpenOemAutostart(active.rom);
                 }
             })
@@ -1458,6 +1666,7 @@ public class MainActivity extends Activity {
                         try { startActivity(new Intent(Settings.ACTION_SETTINGS)); } catch (Throwable ignored2) {}
                     }
                 })
+                .setNeutralButton(tr("О приложении (3 точки ⋮)", "App Info (3 dots ⋮)"), (d, w) -> openAppInfoSettings())
                 .setNegativeButton(tr("Позже", "Later"), null)
                 .show();
             return;
@@ -1949,6 +2158,7 @@ public class MainActivity extends Activity {
                         previewDropView.setGeometry(posX, posY, iconSize, effectSize);
                         targetRing.invalidate();
                         previewDropView.triggerDrop(null);
+                        updatePrecisionReadouts();
                         savePrefs();
                         Toast.makeText(MainActivity.this, "Откалибровано: X=" + posX + ", Y=" + posY, Toast.LENGTH_SHORT).show();
                     });
