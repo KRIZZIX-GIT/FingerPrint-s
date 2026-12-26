@@ -249,6 +249,13 @@ public class MainActivity extends Activity {
         titleBox.addView(appTitle);
         titleBox.addView(tgLink);
 
+        TextView fixedBy = new TextView(this);
+        fixedBy.setText("fixed by KRIZZIX & GROK");
+        fixedBy.setTextColor(colOnSurfaceVariant);
+        fixedBy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        fixedBy.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleBox.addView(fixedBy);
+
         statusBadge = new TextView(this);
         statusBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         statusBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -427,9 +434,34 @@ public class MainActivity extends Activity {
 
         Button pickWpBtn = createPillButton(tr("Обои", "Wallpaper"), colSecondaryContainer, colOnSecondaryContainer, false);
         pickWpBtn.setOnClickListener(v -> {
+            if (prefs.getBoolean("has_custom_wallpaper", false)) {
+                new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(tr("Обои", "Wallpaper"))
+                    .setItems(new String[]{
+                        tr("Авто: обои экрана блокировки", "Auto: lockscreen wallpaper"),
+                        tr("Выбрать фото вручную", "Pick a photo manually")
+                    }, (d, which) -> {
+                        if (which == 0) {
+                            prefs.edit().putBoolean("has_custom_wallpaper", false).apply();
+                            refreshAutoWallpaper(true);
+                        } else {
+                            Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                            pick.setType("image/*");
+                            startActivityForResult(Intent.createChooser(pick, "Выбери обои локскрина"), REQ_PICK_WALLPAPER);
+                        }
+                    })
+                    .setNegativeButton(tr("Отмена", "Cancel"), null)
+                    .show();
+                return;
+            }
             Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
             pick.setType("image/*");
             startActivityForResult(Intent.createChooser(pick, "Выбери обои локскрина"), REQ_PICK_WALLPAPER);
+        });
+        pickWpBtn.setOnLongClickListener(v -> {
+            prefs.edit().putBoolean("has_custom_wallpaper", false).apply();
+            refreshAutoWallpaper(true);
+            return true;
         });
 
         Button guideBtn = createPillButton(tr("Инструкция", "Guide"), colSecondaryContainer, colOnSecondaryContainer, false);
@@ -603,6 +635,111 @@ public class MainActivity extends Activity {
         bottomPanel.addView(speedSlider, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ));
+
+        // Root-режим (Magisk) для обхода перехвата касаний системным UDFPS-оверлеем
+        boolean curRootMode = fpSp.getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false);
+
+        LinearLayout rootModeRow = new LinearLayout(this);
+        rootModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        rootModeRow.setGravity(Gravity.CENTER_VERTICAL);
+        rootModeRow.setPadding(0, dp(8), 0, 0);
+
+        TextView rootStatusText = new TextView(this);
+        rootStatusText.setText(curRootMode
+            ? tr("Root (Magisk): Вкл", "Root (Magisk): On")
+            : tr("Root (Magisk): Выкл (для Pixel / AOSP)", "Root (Magisk): Off (for Pixel / AOSP)"));
+        rootStatusText.setTextColor(curRootMode ? colPrimary : colOnSurfaceVariant);
+        rootStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        rootStatusText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        rootStatusText.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btnRootMode = createPillButton(
+            curRootMode ? tr("✓ Root", "✓ Root") : tr("Root", "Root"),
+            curRootMode ? colPrimary : colSecondaryContainer,
+            curRootMode ? colOnPrimary : colOnSecondaryContainer,
+            curRootMode
+        );
+
+        Runnable refreshRootUi = () -> {
+            boolean enabled = fpSp.getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false);
+            btnRootMode.setText(enabled ? tr("✓ Root", "✓ Root") : tr("Root", "Root"));
+            btnRootMode.setBackground(createRoundedBg(enabled ? colPrimary : colSecondaryContainer, dp(20), 0, 0));
+            btnRootMode.setTextColor(enabled ? colOnPrimary : colOnSecondaryContainer);
+            if (!enabled) {
+                rootStatusText.setText(tr("Root (Magisk): Выкл (для Pixel / AOSP)", "Root (Magisk): Off (for Pixel / AOSP)"));
+                rootStatusText.setTextColor(colOnSurfaceVariant);
+            }
+        };
+
+        if (curRootMode) {
+            bgExecutor.execute(() -> {
+                RootTouchMonitor.RootCheckResult res = RootTouchMonitor.checkRootAndDiscover();
+                mainHandler.post(() -> {
+                    if (!fpSp.getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false)) return;
+                    if (res.hasRoot && res.device != null) {
+                        rootStatusText.setText(tr("Root: ", "Root: ") + res.device.shortLabel());
+                        rootStatusText.setTextColor(colPrimary);
+                    } else if (res.hasRoot) {
+                        rootStatusText.setText(tr("Root: активен (поиск сенсора...)", "Root: active (scanning...)"));
+                        rootStatusText.setTextColor(colPrimary);
+                    } else {
+                        rootStatusText.setText(tr("Root: нет доступа (Magisk)", "Root: access denied (Magisk)"));
+                        rootStatusText.setTextColor(colOnSurfaceVariant);
+                    }
+                });
+            });
+        }
+
+        btnRootMode.setOnClickListener(v -> {
+            boolean currentlyEnabled = fpSp.getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false);
+            if (currentlyEnabled) {
+                fpSp.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false).apply();
+                refreshRootUi.run();
+                Toast.makeText(this, tr("Root-режим выключен", "Root mode disabled"), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            btnRootMode.setEnabled(false);
+            rootStatusText.setText(tr("Проверка Magisk Root...", "Checking Magisk Root..."));
+            bgExecutor.execute(() -> {
+                RootTouchMonitor.RootCheckResult res = RootTouchMonitor.checkRootAndDiscover();
+                mainHandler.post(() -> {
+                    btnRootMode.setEnabled(true);
+                    if (res.hasRoot) {
+                        fpSp.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, true).apply();
+                        refreshRootUi.run();
+                        if (res.device != null) {
+                            rootStatusText.setText(tr("Root: ", "Root: ") + res.device.shortLabel());
+                            rootStatusText.setTextColor(colPrimary);
+                            Toast.makeText(this,
+                                tr("Root-режим включён: ", "Root mode enabled: ") + res.device.path,
+                                Toast.LENGTH_SHORT).show();
+                        } else {
+                            rootStatusText.setText(tr("Root: включён (сенсор не найден)", "Root: enabled (sensor not found)"));
+                            rootStatusText.setTextColor(colPrimary);
+                            Toast.makeText(this,
+                                tr("Root получен, но тачскрин не найден", "Root granted, touchscreen not found"),
+                                Toast.LENGTH_LONG).show();
+                        }
+                    } else {
+                        fpSp.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false).apply();
+                        refreshRootUi.run();
+                        rootStatusText.setText(tr("Root: нет доступа (проверьте Magisk)", "Root: denied (check Magisk)"));
+                        Toast.makeText(this,
+                            tr("Нет Root-доступа. Разрешите приложение в Magisk", "No Root access. Grant permission in Magisk"),
+                            Toast.LENGTH_LONG).show();
+                    }
+                });
+            });
+        });
+
+        LinearLayout.LayoutParams rootBtnLp = new LinearLayout.LayoutParams(dp(96), dp(34));
+        rootBtnLp.leftMargin = dp(8);
+        rootModeRow.addView(rootStatusText);
+        rootModeRow.addView(btnRootMode, rootBtnLp);
+        bottomPanel.addView(rootModeRow, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
 
         FrameLayout.LayoutParams bpLp = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -864,7 +1001,41 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-                updateServiceStatus();
+        updateServiceStatus();
+        refreshAutoWallpaper(false);
+    }
+
+    /** Auto-extracts the lockscreen wallpaper for the preview unless the user picked a manual photo. */
+    private void refreshAutoWallpaper(boolean showToast) {
+        if (prefs.getBoolean("has_custom_wallpaper", false)) return;
+        final boolean allowRoot = WallpaperExtractor.rootModeEnabled(this);
+        bgExecutor.execute(() -> {
+            try {
+                Bitmap bmp = WallpaperExtractor.extractAndSave(this, allowRoot);
+                if (bmp == null) {
+                    File saved = new File(getFilesDir(), WallpaperExtractor.SOURCE_FILE);
+                    if (saved.exists()) {
+                        int[] sz = WallpaperExtractor.screenSize(this);
+                        bmp = decodeSampledBitmapFromFile(saved, sz[0], sz[1]);
+                    }
+                }
+                if (bmp == null) {
+                    if (showToast) mainHandler.post(() -> Toast.makeText(MainActivity.this,
+                        tr("Не удалось получить обои автоматически", "Could not read wallpaper automatically"),
+                        Toast.LENGTH_SHORT).show());
+                    return;
+                }
+                final Bitmap ready = bmp;
+                int[] sz = WallpaperExtractor.screenSize(this);
+                mainHandler.post(() -> {
+                    bgView.setImageBitmap(ready);
+                    previewDropView.setBackground(ready, sz[0], sz[1], 0f, 0f);
+                    if (showToast) Toast.makeText(MainActivity.this,
+                        tr("Используются обои экрана блокировки", "Using lockscreen wallpaper"),
+                        Toast.LENGTH_SHORT).show();
+                });
+            } catch (Throwable ignored) {}
+        });
     }
 
     private int resolveSystemColor(String name, String fallbackHex) {
