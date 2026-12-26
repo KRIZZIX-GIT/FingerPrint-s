@@ -165,4 +165,52 @@ public class CompatAndWallpaperTest {
         String withShort = "com.app.one/.SvcOne:" + BootReceiver.SERVICE_COMPONENT_SHORT;
         assertEquals(withShort, BootReceiver.ensureServiceInEnabledList(withShort, svc));
     }
+
+    @Test
+    public void resolveManualRomOverrideAndFallback() {
+        DeviceCompatProfile auto = new DeviceCompatProfile(36, DeviceCompatProfile.RomFamily.EVOLUTION_X, "evo=11.5");
+
+        assertSame(auto, DeviceCompatProfile.resolve(null, auto));
+        assertSame(auto, DeviceCompatProfile.resolve("", auto));
+        assertSame(auto, DeviceCompatProfile.resolve("AUTO", auto));
+        assertSame(auto, DeviceCompatProfile.resolve("auto", auto));
+        assertSame(auto, DeviceCompatProfile.resolve("UNKNOWN_ROM_XYZ", auto));
+        assertFalse(auto.isManualOverride);
+
+        DeviceCompatProfile oneUi = DeviceCompatProfile.resolve("ONE_UI", auto);
+        assertEquals(DeviceCompatProfile.RomFamily.ONE_UI, oneUi.rom);
+        assertEquals(36, oneUi.sdkInt);
+        assertTrue(oneUi.isManualOverride);
+
+        DeviceCompatProfile hyper = DeviceCompatProfile.resolve("hyperos_miui", auto);
+        assertEquals(DeviceCompatProfile.RomFamily.HYPEROS_MIUI, hyper.rom);
+        assertTrue(hyper.isManualOverride);
+
+        DeviceCompatProfile nothing = DeviceCompatProfile.resolve("NOTHING_OS", auto);
+        assertEquals(DeviceCompatProfile.RomFamily.NOTHING_OS, nothing.rom);
+        assertTrue(nothing.matchesFingerprintKeyword("nt_udfps_icon"));
+
+        DeviceCompatProfile oplus = DeviceCompatProfile.resolve("OXYGEN_COLOR_OS", auto);
+        assertEquals(DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS, oplus.rom);
+        assertTrue(oplus.matchesFingerprintKeyword("OnScreenFingerprintView"));
+
+        DeviceCompatProfile generic = DeviceCompatProfile.resolve("GENERIC", auto);
+        assertEquals(DeviceCompatProfile.RomFamily.GENERIC, generic.rom);
+        assertTrue(generic.matchesFingerprintKeyword("onscreenfingerprint"));
+        assertTrue(generic.matchesFingerprintKeyword("sec_biometric"));
+        assertTrue(generic.matchesFingerprintKeyword("gxzw"));
+    }
+
+    @Test
+    public void allRomFamiliesHaveDisplayNamesAndKeywords() {
+        for (DeviceCompatProfile.RomFamily rf : DeviceCompatProfile.RomFamily.values()) {
+            DeviceCompatProfile p = new DeviceCompatProfile(35, rf, "");
+            assertFalse(p.displayName(true).isEmpty());
+            assertFalse(p.displayName(false).isEmpty());
+            assertFalse(p.shortName(true).isEmpty());
+            assertFalse(p.shortSummary(true).isEmpty());
+            assertTrue(p.matchesFingerprintKeyword("udfps"));
+            assertTrue(p.matchesFingerprintKeyword("fingerprint"));
+        }
+    }
 }

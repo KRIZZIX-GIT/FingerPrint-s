@@ -67,6 +67,10 @@ public final class PrefsHelper {
             ed.putFloat("icon_crop_dx", src.getFloat("icon_crop_dx", 0f));
             ed.putFloat("icon_crop_dy", src.getFloat("icon_crop_dy", 0f));
             ed.putInt("anim_speed_pct", src.getInt("anim_speed_pct", 100));
+            ed.putString(DeviceCompatProfile.PREF_ROM_OVERRIDE,
+                src.getString(DeviceCompatProfile.PREF_ROM_OVERRIDE, DeviceCompatProfile.OVERRIDE_AUTO));
+            ed.putBoolean(DeviceCompatProfile.PREF_SETUP_COMPLETED,
+                src.getBoolean(DeviceCompatProfile.PREF_SETUP_COMPLETED, false));
             if (src.contains("scanner_type")) {
                 ed.putInt("scanner_type", src.getInt("scanner_type", TouchDetectorOverlayService.SCANNER_ULTRASONIC));
             }

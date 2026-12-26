@@ -16,6 +16,8 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.hardware.camera2.CameraManager;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -54,6 +56,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private KeyguardManager km;
     private PowerManager pm;
     private CameraManager camMgr;
+    private DisplayManager displayManager;
+    private int lastDisplayState = Display.STATE_UNKNOWN;
 
     private LiquidDropView dropView;
     private LiquidDropView iconOverlayView;
@@ -63,7 +67,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private DeviceCompatProfile compatProfile = null;
 
     private DeviceCompatProfile profile() {
-        if (compatProfile == null) compatProfile = DeviceCompatProfile.get();
+        if (compatProfile == null) compatProfile = DeviceCompatProfile.resolve(this);
         return compatProfile;
     }
     private SharedPreferences.OnSharedPreferenceChangeListener prefListener;
@@ -86,6 +90,33 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private final Runnable lockscreenTimeoutRunnable = () -> {
         if (isLocked() && (dropView == null || !dropView.isRunning())) {
             destroyOverlay("lockscreen-timeout");
+        }
+    };
+
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) {}
+        @Override public void onDisplayRemoved(int displayId) {}
+        @Override
+        public void onDisplayChanged(int displayId) {
+            if (displayId != Display.DEFAULT_DISPLAY || displayManager == null) return;
+            Display d = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+            if (d == null) return;
+            int state = d.getState();
+            boolean wasOffOrDoze = (lastDisplayState == Display.STATE_OFF
+                || lastDisplayState == Display.STATE_DOZE
+                || lastDisplayState == Display.STATE_DOZE_SUSPEND);
+            lastDisplayState = state;
+            if (wasOffOrDoze && state == Display.STATE_ON) {
+                if (prevLocked && !isLocked() && !unlockHandled && !blockedByNonFp) {
+                    Log.i(ROOT_TAG, "DisplayListener: instant AOD/Doze -> STATE_ON unlock detected");
+                    onUnlocked();
+                } else if (isLocked() && !animActive) {
+                    mountTouchWatcher();
+                    syncIconOverlay();
+                }
+            } else if (state == Display.STATE_OFF || state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND) {
+                unmountIconOverlay();
+            }
         }
     };
 
@@ -199,6 +230,14 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
         pm = (PowerManager) getSystemService(POWER_SERVICE);
         camMgr = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager != null) {
+            try {
+                Display d = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+                if (d != null) lastDisplayState = d.getState();
+                displayManager.registerDisplayListener(displayListener, uiHandler);
+            } catch (Throwable ignored) {}
+        }
 
         if (camMgr != null) {
             try {
@@ -224,7 +263,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         uiHandler.removeCallbacks(wallpaperSyncRunnable);
         uiHandler.postDelayed(wallpaperSyncRunnable, WALLPAPER_SYNC_MS);
 
-        compatProfile = DeviceCompatProfile.get();
+        compatProfile = DeviceCompatProfile.resolve(this);
         compatProfile.log();
         Log.i(ROOT_TAG, "service connected: rootMode=" + isRootModeEnabled()
             + " unlockFallback=" + PrefsHelper.getPrefs(this).getBoolean(PREF_UNLOCK_FALLBACK, true));
@@ -249,6 +288,11 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             prefListener = (sharedPreferences, key) -> {
                 if (PREF_ROOT_MODE.equals(key)) {
                     uiHandler.post(this::syncRootMonitor);
+                } else if (DeviceCompatProfile.PREF_ROM_OVERRIDE.equals(key)) {
+                    uiHandler.post(() -> {
+                        compatProfile = DeviceCompatProfile.resolve(TouchDetectorOverlayService.this);
+                        compatProfile.log();
+                    });
                 } else if ("icon_type".equals(key) || "custom_symbol".equals(key)
                     || "pos_x".equals(key) || "pos_y".equals(key) || "icon_size".equals(key)
                     || "icon_crop_scale".equals(key) || "icon_crop_dx".equals(key)
@@ -993,6 +1037,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         if (rootTouchMonitor != null) {
             rootTouchMonitor.stop();
         }
+        if (displayManager != null) {
+            try { displayManager.unregisterDisplayListener(displayListener); } catch (Throwable ignored) {}
+        }
         destroyOverlay("unbind");
         return super.onUnbind(intent);
     }
@@ -1012,6 +1059,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 PrefsHelper.getPrefs(this)
                     .unregisterOnSharedPreferenceChangeListener(prefListener);
             } catch (Throwable ignored) {}
+        }
+        if (displayManager != null) {
+            try { displayManager.unregisterDisplayListener(displayListener); } catch (Throwable ignored) {}
         }
         if (camMgr != null) {
             try {

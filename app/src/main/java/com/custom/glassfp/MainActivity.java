@@ -56,6 +56,12 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_GIF = 103;
     private static final String TG_URL = "https://t.me/petrovskiytechh";
     private boolean pendingAutoWallpaperAfterStoragePerm = false;
+    private TextView profileBadge;
+    private TextView scannerTitleView;
+    private Button btnUltView;
+    private Button btnOptView;
+    private TextView rootStatusView;
+    private Button btnRootModeView;
 
     private int posX;
     private int posY;
@@ -264,6 +270,14 @@ public class MainActivity extends Activity {
         fixedBy.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         titleBox.addView(fixedBy);
 
+        profileBadge = new TextView(this);
+        profileBadge.setTextColor(colPrimary);
+        profileBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        profileBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        profileBadge.setPadding(0, dp(2), 0, 0);
+        profileBadge.setOnClickListener(v -> showSettingsDialog());
+        titleBox.addView(profileBadge);
+
         statusBadge = new TextView(this);
         statusBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         statusBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -291,6 +305,28 @@ public class MainActivity extends Activity {
         langLp.rightMargin = dp(8);
         headerRow.addView(langBtn, langLp);
         headerRow.addView(statusBadge);
+
+        Button settingsBtn = new Button(this);
+        settingsBtn.setText("⚙");
+        settingsBtn.setAllCaps(false);
+        settingsBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        settingsBtn.setTextColor(colOnSecondaryContainer);
+        settingsBtn.setBackground(createRoundedBg(colSecondaryContainer, dp(12), 0, 0));
+        settingsBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
+        settingsBtn.setMinWidth(0);
+        settingsBtn.setMinimumWidth(0);
+        settingsBtn.setMinHeight(0);
+        settingsBtn.setMinimumHeight(0);
+        settingsBtn.setStateListAnimator(null);
+        settingsBtn.setContentDescription(tr("Настройки", "Settings"));
+        settingsBtn.setOnClickListener(v -> showSettingsDialog());
+
+        LinearLayout.LayoutParams gearLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        gearLp.leftMargin = dp(6);
+        headerRow.addView(settingsBtn, gearLp);
 
         LinearLayout.LayoutParams hrLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -507,7 +543,7 @@ public class MainActivity extends Activity {
 
         // Нижняя панель: Переключение режима сканера и Скорость
         SharedPreferences fpSp = prefs;
-        int curScanner = fpSp.getInt("scanner_type", DeviceCompatProfile.get().defaultScannerType());
+        int curScanner = fpSp.getInt("scanner_type", DeviceCompatProfile.resolve(this).defaultScannerType());
         int curSpeed = fpSp.getInt("anim_speed_pct", 100);
 
         LinearLayout bottomPanel = new LinearLayout(this);
@@ -521,6 +557,7 @@ public class MainActivity extends Activity {
         scannerHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView scannerTitle = new TextView(this);
+        scannerTitleView = scannerTitle;
         scannerTitle.setText(tr(tr("Сканер: ", "Scanner: "), "Scanner: ") + (curScanner == 1 ? tr(tr("Ультразвук", "Ultrasonic"), "Ultrasonic") : tr(tr("Оптика", "Optical"), "Optical")));
         scannerTitle.setTextColor(colPrimary);
         scannerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -578,6 +615,8 @@ public class MainActivity extends Activity {
         sBtnLp1.rightMargin = dp(6);
         LinearLayout.LayoutParams sBtnLp2 = new LinearLayout.LayoutParams(0, dp(36), 1f);
         sBtnLp2.leftMargin = dp(6);
+        btnUltView = btnUlt;
+        btnOptView = btnOpt;
         scannerBtnRow.addView(btnUlt, sBtnLp1);
         scannerBtnRow.addView(btnOpt, sBtnLp2);
         bottomPanel.addView(scannerBtnRow);
@@ -615,6 +654,7 @@ public class MainActivity extends Activity {
         rootModeRow.setPadding(0, dp(8), 0, 0);
 
         TextView rootStatusText = new TextView(this);
+        rootStatusView = rootStatusText;
         rootStatusText.setText(curRootMode
             ? tr("Root (Magisk): Вкл", "Root (Magisk): On")
             : tr("Root (Magisk): Выкл (для Pixel / AOSP)", "Root (Magisk): Off (for Pixel / AOSP)"));
@@ -630,6 +670,7 @@ public class MainActivity extends Activity {
             curRootMode
         );
 
+        btnRootModeView = btnRootMode;
         Runnable refreshRootUi = () -> {
             boolean enabled = fpSp.getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false);
             btnRootMode.setText(enabled ? tr("✓ Root", "✓ Root") : tr("Root", "Root"));
@@ -639,6 +680,7 @@ public class MainActivity extends Activity {
                 rootStatusText.setText(tr("Root (Magisk): Выкл (для Pixel / AOSP)", "Root (Magisk): Off (for Pixel / AOSP)"));
                 rootStatusText.setTextColor(colOnSurfaceVariant);
             }
+            updateProfileBadge();
         };
 
         if (curRootMode) {
@@ -725,10 +767,317 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         updateServiceStatus();
+        updateProfileBadge();
 
-        if (!prefs.getBoolean("guide_shown_v2", false)) {
+        if (!prefs.getBoolean(DeviceCompatProfile.PREF_SETUP_COMPLETED, false)) {
             prefs.edit().putBoolean("guide_shown_v2", true).apply();
-            showInstructionDialog();
+            mainHandler.post(this::showSetupWizard);
+        }
+    }
+
+    private void updateProfileBadge() {
+        if (profileBadge == null) return;
+        DeviceCompatProfile p = DeviceCompatProfile.resolve(this);
+        boolean rootOn = WallpaperExtractor.rootModeEnabled(this);
+        String modeLabel = rootOn ? "Root" : tr("Без Root", "Non-Root");
+        String manualTag = p.isManualOverride ? tr(" (вручную)", " (manual)") : "";
+        profileBadge.setText(p.shortName(isRussianUi()) + manualTag
+            + " • Android " + Build.VERSION.RELEASE + " • " + modeLabel);
+    }
+
+    private void syncScannerButtonsUi() {
+        if (scannerTitleView == null || btnUltView == null || btnOptView == null) return;
+        int cur = prefs.getInt("scanner_type", DeviceCompatProfile.resolve(this).defaultScannerType());
+        boolean ult = (cur == TouchDetectorOverlayService.SCANNER_ULTRASONIC);
+        scannerTitleView.setText(ult
+            ? tr("Сканер: Ультразвук", "Scanner: Ultrasonic")
+            : tr("Сканер: Оптика", "Scanner: Optical"));
+        btnUltView.setText(ult ? tr("✓ Ультразвук", "✓ Ultrasonic") : tr("Ультразвук", "Ultrasonic"));
+        btnOptView.setText(!ult ? tr("✓ Оптика", "✓ Optical") : tr("Оптика", "Optical"));
+        btnUltView.setBackground(createRoundedBg(ult ? colPrimary : colSecondaryContainer, dp(20), 0, 0));
+        btnUltView.setTextColor(ult ? colOnPrimary : colOnSecondaryContainer);
+        btnOptView.setBackground(createRoundedBg(!ult ? colPrimary : colSecondaryContainer, dp(20), 0, 0));
+        btnOptView.setTextColor(!ult ? colOnPrimary : colOnSecondaryContainer);
+    }
+
+    private void syncRootModeUi(String detectedDeviceLabel) {
+        boolean enabled = WallpaperExtractor.rootModeEnabled(this);
+        if (btnRootModeView != null) {
+            btnRootModeView.setText(enabled ? tr("✓ Root", "✓ Root") : tr("Root", "Root"));
+            btnRootModeView.setBackground(createRoundedBg(enabled ? colPrimary : colSecondaryContainer, dp(20), 0, 0));
+            btnRootModeView.setTextColor(enabled ? colOnPrimary : colOnSecondaryContainer);
+        }
+        if (rootStatusView != null) {
+            if (enabled) {
+                rootStatusView.setText(detectedDeviceLabel != null
+                    ? (tr("Root: ", "Root: ") + detectedDeviceLabel)
+                    : tr("Root (Magisk): Вкл", "Root (Magisk): On"));
+                rootStatusView.setTextColor(colPrimary);
+            } else {
+                rootStatusView.setText(tr("Root (Magisk): Выкл (для Pixel / AOSP)", "Root (Magisk): Off (for Pixel / AOSP)"));
+                rootStatusView.setTextColor(colOnSurfaceVariant);
+            }
+        }
+        updateProfileBadge();
+    }
+
+    // ==================== First-Launch Onboarding Wizard ====================
+
+    private void showSetupWizard() {
+        showWizardStep1Root();
+    }
+
+    private void showWizardStep1Root() {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(tr("Шаг 1 из 2 • Режим работы", "Step 1 of 2 • Mode"))
+            .setMessage(tr(
+                "Есть ли на телефоне Root (Magisk / KernelSU)?\n\n"
+                    + "• Да, есть Root — максимальная точность: чтение тачскрина напрямую из ядра, авто-обои без лишних разрешений и автовосстановление после перезагрузки.\n\n"
+                    + "• Нет, без Root — работа через Спецвозможности и адаптивный режим под вашу прошивку.",
+                "Does this phone have Root (Magisk / KernelSU)?\n\n"
+                    + "• Yes, I have Root — maximum accuracy: direct kernel touchscreen events, instant lockscreen wallpaper, and reboot auto-restore.\n\n"
+                    + "• No, without Root — uses Accessibility + smart ROM-adapted fallback."
+            ))
+            .setCancelable(false)
+            .setPositiveButton(tr("Да, есть Root", "Yes, I have Root"), (d, w) -> {
+                Toast.makeText(this, tr("Проверка Root-доступа...", "Checking Root access..."), Toast.LENGTH_SHORT).show();
+                bgExecutor.execute(() -> {
+                    RootTouchMonitor.RootCheckResult res = RootTouchMonitor.checkRootAndDiscover();
+                    mainHandler.post(() -> {
+                        if (res.hasRoot) {
+                            prefs.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, true).apply();
+                            PrefsHelper.mirrorCriticalToDeviceProtected(this);
+                            syncRootModeUi(res.device != null ? res.device.shortLabel() : null);
+                            refreshAutoWallpaper(false);
+                            showWizardStep2Rom();
+                        } else {
+                            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                .setTitle(tr("Root-доступ не получен", "Root access not granted"))
+                                .setMessage(tr(
+                                    "Не удалось получить права суперпользователя (su). Проверьте Magisk / KernelSU и попробуйте снова или продолжите без Root.",
+                                    "Could not obtain superuser (su) access. Check Magisk / KernelSU and retry, or continue without Root."
+                                ))
+                                .setCancelable(false)
+                                .setPositiveButton(tr("Повторить", "Retry"), (d2, w2) -> showWizardStep1Root())
+                                .setNegativeButton(tr("Продолжить без Root", "Continue without Root"), (d2, w2) -> {
+                                    prefs.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false).apply();
+                                    PrefsHelper.mirrorCriticalToDeviceProtected(this);
+                                    syncRootModeUi(null);
+                                    showWizardStep2Rom();
+                                })
+                                .show();
+                        }
+                    });
+                });
+            })
+            .setNegativeButton(tr("Нет, без Root", "No, without Root"), (d, w) -> {
+                prefs.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false).apply();
+                PrefsHelper.mirrorCriticalToDeviceProtected(this);
+                syncRootModeUi(null);
+                showWizardStep2Rom();
+            })
+            .show();
+    }
+
+    private void showWizardStep2Rom() {
+        DeviceCompatProfile auto = DeviceCompatProfile.detectAuto();
+        String detectedLine = auto.displayName(isRussianUi())
+            + " • Android " + Build.VERSION.RELEASE + " (API " + auto.sdkInt + ")";
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(tr("Шаг 2 из 2 • Прошивка", "Step 2 of 2 • ROM"))
+            .setMessage(tr("Обнаружено:\n", "Detected:\n")
+                + detectedLine + "\n\n"
+                + auto.shortSummary(isRussianUi()) + "\n\n"
+                + tr("Прошивка определена правильно?", "Was your ROM detected correctly?"))
+            .setCancelable(false)
+            .setPositiveButton(tr("Да, верно", "Yes, correct"), (d, w) -> {
+                applyRomSelection(DeviceCompatProfile.OVERRIDE_AUTO, true);
+            })
+            .setNegativeButton(tr("Нет, выбрать вручную", "No, choose manually"), (d, w) -> {
+                showManualRomPicker(true);
+            })
+            .show();
+    }
+
+    private void showManualRomPicker(boolean completingWizard) {
+        final DeviceCompatProfile.RomFamily[] families = DeviceCompatProfile.RomFamily.values();
+        DeviceCompatProfile current = DeviceCompatProfile.resolve(this);
+        String[] labels = new String[families.length];
+        for (int i = 0; i < families.length; i++) {
+            String prefix = (families[i] == current.rom) ? "✓ " : "";
+            labels[i] = prefix + DeviceCompatProfile.displayName(families[i], isRussianUi());
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(tr("Выберите прошивку", "Choose your ROM"))
+            .setItems(labels, (d, which) -> {
+                applyRomSelection(families[which].name(), completingWizard);
+            });
+        if (completingWizard) {
+            b.setCancelable(false);
+        } else {
+            b.setNegativeButton(tr("Отмена", "Cancel"), null);
+        }
+        b.show();
+    }
+
+    private void applyRomSelection(String romOverride, boolean completingWizard) {
+        SharedPreferences.Editor ed = prefs.edit()
+            .putString(DeviceCompatProfile.PREF_ROM_OVERRIDE, romOverride);
+        if (completingWizard) {
+            ed.putBoolean(DeviceCompatProfile.PREF_SETUP_COMPLETED, true);
+        }
+        ed.apply();
+
+        DeviceCompatProfile resolved = DeviceCompatProfile.resolve(this);
+        if (!prefs.contains("scanner_type") || !DeviceCompatProfile.OVERRIDE_AUTO.equals(romOverride)) {
+            prefs.edit().putInt("scanner_type", resolved.defaultScannerType()).apply();
+        }
+        PrefsHelper.mirrorCriticalToDeviceProtected(this);
+        syncScannerButtonsUi();
+        updateProfileBadge();
+
+        Toast.makeText(this,
+            tr("Профиль: ", "Profile: ") + resolved.displayName(isRussianUi()),
+            Toast.LENGTH_SHORT).show();
+
+        if (completingWizard && !isAccessibilityServiceEnabled()) {
+            showPostApplyGuidance(tr("Завершение настройки", "Finish setup"), true);
+        }
+    }
+
+    // ==================== Settings Dialog (⚙) ====================
+
+    private void showSettingsDialog() {
+        DeviceCompatProfile active = DeviceCompatProfile.resolve(this);
+        boolean rootOn = WallpaperExtractor.rootModeEnabled(this);
+        boolean a11yOk = isAccessibilityServiceEnabled();
+        boolean batteryOk = isIgnoringBatteryOptimizations();
+        boolean filesOk = Environment.isExternalStorageManager();
+        boolean overlayOk = Settings.canDrawOverlays(this);
+
+        String modeStr = rootOn ? "Root (Magisk / KernelSU)" : tr("Без Root", "Non-Root");
+        String romModeStr = active.isManualOverride ? tr("вручную", "manual") : tr("авто", "auto");
+        String statusLine = tr("Режим: ", "Mode: ") + modeStr
+            + "\n" + tr("Прошивка: ", "ROM: ") + active.displayName(isRussianUi()) + " (" + romModeStr + ")"
+            + "\nAndroid " + Build.VERSION.RELEASE + " (API " + active.sdkInt + ")"
+            + "\n\n"
+            + (a11yOk ? "✓ " : "✕ ") + tr("Спецвозможности", "Accessibility") + "   "
+            + (batteryOk ? "✓ " : "✕ ") + tr("Батарея", "Battery") + "\n"
+            + ((rootOn || filesOk) ? "✓ " : "✕ ") + tr("Авто-обои", "Auto-wallpaper") + "   "
+            + (overlayOk ? "✓ " : "○ ") + tr("Поверх окон", "Overlay fallback");
+
+        List<String> actions = new ArrayList<>();
+        actions.add(rootOn
+            ? tr("Переключить на режим «Без Root»", "Switch to Non-Root mode")
+            : tr("Включить Root-режим (Magisk / KernelSU)", "Enable Root mode (Magisk / KernelSU)"));
+        actions.add(tr("Выбрать прошивку вручную", "Choose ROM manually"));
+        actions.add(tr("Определить прошивку автоматически заново", "Re-detect ROM automatically"));
+        actions.add(tr("Запустить мастер настройки заново", "Re-run Setup Wizard"));
+        actions.add(tr("Проверить разрешения и автозапуск", "Check permissions & autostart"));
+        if (active.rom == DeviceCompatProfile.RomFamily.HYPEROS_MIUI
+            || active.rom == DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS) {
+            actions.add(tr("Открыть Автозапуск прошивки (OEM)", "Open ROM Autostart settings (OEM)"));
+        }
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(dp(22), dp(14), dp(22), dp(8));
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(tr("⚙ Настройки и совместимость", "⚙ Settings & Compatibility"));
+        titleTv.setTextColor(colOnSurface);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        header.addView(titleTv);
+
+        TextView infoTv = new TextView(this);
+        infoTv.setText(statusLine);
+        infoTv.setTextColor(colOnSurfaceVariant);
+        infoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        infoTv.setPadding(0, dp(8), 0, dp(4));
+        header.addView(infoTv);
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setCustomTitle(header)
+            .setItems(actions.toArray(new String[0]), (d, which) -> {
+                if (which == 0) {
+                    toggleRootModeFromSettings(!rootOn);
+                } else if (which == 1) {
+                    showManualRomPicker(false);
+                } else if (which == 2) {
+                    prefs.edit().putString(DeviceCompatProfile.PREF_ROM_OVERRIDE, DeviceCompatProfile.OVERRIDE_AUTO).apply();
+                    DeviceCompatProfile fresh = DeviceCompatProfile.detectAuto();
+                    PrefsHelper.mirrorCriticalToDeviceProtected(this);
+                    updateProfileBadge();
+                    Toast.makeText(this,
+                        tr("Определено: ", "Detected: ") + fresh.displayName(isRussianUi()) + " • Android " + Build.VERSION.RELEASE,
+                        Toast.LENGTH_LONG).show();
+                } else if (which == 3) {
+                    showSetupWizard();
+                } else if (which == 4) {
+                    showPostApplyGuidance(tr("Разрешения и автозапуск", "Permissions & Autostart"), true);
+                } else if (which == 5) {
+                    tryOpenOemAutostart(active.rom);
+                }
+            })
+            .setNegativeButton(tr("Закрыть", "Close"), null)
+            .show();
+    }
+
+    private void toggleRootModeFromSettings(boolean enable) {
+        if (!enable) {
+            prefs.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false).apply();
+            PrefsHelper.mirrorCriticalToDeviceProtected(this);
+            syncRootModeUi(null);
+            Toast.makeText(this, tr("Переключено на режим без Root", "Switched to Non-Root mode"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, tr("Проверка Magisk Root...", "Checking Magisk Root..."), Toast.LENGTH_SHORT).show();
+        bgExecutor.execute(() -> {
+            RootTouchMonitor.RootCheckResult res = RootTouchMonitor.checkRootAndDiscover();
+            mainHandler.post(() -> {
+                if (res.hasRoot) {
+                    prefs.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, true).apply();
+                    PrefsHelper.mirrorCriticalToDeviceProtected(this);
+                    syncRootModeUi(res.device != null ? res.device.shortLabel() : null);
+                    refreshAutoWallpaper(false);
+                    Toast.makeText(this,
+                        tr("Root-режим включён!", "Root mode enabled!"),
+                        Toast.LENGTH_SHORT).show();
+                } else {
+                    prefs.edit().putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false).apply();
+                    PrefsHelper.mirrorCriticalToDeviceProtected(this);
+                    syncRootModeUi(null);
+                    Toast.makeText(this,
+                        tr("Нет Root-доступа. Проверьте Magisk / KernelSU", "No Root access. Check Magisk / KernelSU"),
+                        Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    private void tryOpenOemAutostart(DeviceCompatProfile.RomFamily rom) {
+        Intent[] candidates;
+        if (rom == DeviceCompatProfile.RomFamily.HYPEROS_MIUI) {
+            candidates = new Intent[]{
+                new Intent().setComponent(new ComponentName("com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))
+            };
+        } else {
+            candidates = new Intent[]{
+                new Intent().setComponent(new ComponentName("com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+                new Intent().setComponent(new ComponentName("com.oplus.battery",
+                    "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity")),
+                new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))
+            };
+        }
+        for (Intent intent : candidates) {
+            try {
+                startActivity(intent);
+                return;
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -1154,7 +1503,7 @@ public class MainActivity extends Activity {
         }
 
         String romHint = "";
-        DeviceCompatProfile.RomFamily rf = DeviceCompatProfile.get().rom;
+        DeviceCompatProfile.RomFamily rf = DeviceCompatProfile.resolve(this).rom;
         if (!rootOn && (rf == DeviceCompatProfile.RomFamily.ONE_UI || rf == DeviceCompatProfile.RomFamily.HYPEROS_MIUI
             || rf == DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS)) {
             romHint = tr(

@@ -1,5 +1,6 @@
 package com.custom.glassfp;
 
+import android.content.Context;
 import android.os.Build;
 import android.util.Log;
 
@@ -10,20 +11,23 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Lightweight Android version + ROM family detection so non-root UDFPS heuristics and
- * wallpaper extraction adapt automatically across ROMs.
+ * Lightweight Android version + ROM family detection (with optional user manual override)
+ * so non-root UDFPS heuristics, scanner defaults, and OEM guidance adapt across ROMs.
  */
 public final class DeviceCompatProfile {
 
     public static final String TAG = "GlassFP-RootTouch";
+    public static final String PREF_ROM_OVERRIDE = "rom_override";
+    public static final String PREF_SETUP_COMPLETED = "setup_completed";
+    public static final String OVERRIDE_AUTO = "AUTO";
 
     public enum RomFamily {
+        ONE_UI,
+        PIXEL_AOSP,
         EVOLUTION_X,
         NOTHING_OS,
-        PIXEL_AOSP,
         HYPEROS_MIUI,
         OXYGEN_COLOR_OS,
-        ONE_UI,
         LINEAGE_CUSTOM,
         GENERIC
     }
@@ -31,30 +35,38 @@ public final class DeviceCompatProfile {
     public final int sdkInt;
     public final RomFamily rom;
     public final String detail;
+    public final boolean isManualOverride;
 
-    private static volatile DeviceCompatProfile cached;
+    private static volatile DeviceCompatProfile cachedAuto;
 
     DeviceCompatProfile(int sdkInt, RomFamily rom, String detail) {
+        this(sdkInt, rom, detail, false);
+    }
+
+    DeviceCompatProfile(int sdkInt, RomFamily rom, String detail, boolean isManualOverride) {
         this.sdkInt = sdkInt;
         this.rom = rom;
         this.detail = detail;
+        this.isManualOverride = isManualOverride;
     }
 
+    /** Returns cached auto-detected profile (no manual override). */
     public static DeviceCompatProfile get() {
-        DeviceCompatProfile p = cached;
+        DeviceCompatProfile p = cachedAuto;
         if (p == null) {
             synchronized (DeviceCompatProfile.class) {
-                p = cached;
+                p = cachedAuto;
                 if (p == null) {
-                    p = detect();
-                    cached = p;
+                    p = detectAuto();
+                    cachedAuto = p;
                 }
             }
         }
         return p;
     }
 
-    private static DeviceCompatProfile detect() {
+    /** Always performs fresh hardware/property ROM auto-detection. */
+    public static DeviceCompatProfile detectAuto() {
         String evo = sysProp("ro.evolution.version");
         String nothing = sysProp("ro.nothing.version");
         if (nothing.isEmpty()) nothing = sysProp("ro.nothing.build.version");
@@ -73,7 +85,36 @@ public final class DeviceCompatProfile {
             + " oneui=" + oneui + " sep=" + sep;
         RomFamily rom = classify(Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.BRAND, Build.DISPLAY,
             Build.FINGERPRINT, evo, nothing, miui, hyper, oplus, lineage, crdroid, pixelos, oneui, sep);
-        return new DeviceCompatProfile(Build.VERSION.SDK_INT, rom, detail);
+        DeviceCompatProfile p = new DeviceCompatProfile(Build.VERSION.SDK_INT, rom, detail, false);
+        cachedAuto = p;
+        return p;
+    }
+
+    /** Resolves active profile respecting user's `rom_override` preference (Direct-Boot safe). */
+    public static DeviceCompatProfile resolve(Context ctx) {
+        DeviceCompatProfile auto = get();
+        if (ctx == null) return auto;
+        try {
+            String override = PrefsHelper.getPrefs(ctx).getString(PREF_ROM_OVERRIDE, OVERRIDE_AUTO);
+            return resolve(override, auto);
+        } catch (Throwable ignored) {
+            return auto;
+        }
+    }
+
+    /** Pure testable resolution given an override string and an auto-detected profile. */
+    static DeviceCompatProfile resolve(String romOverride, DeviceCompatProfile autoDetected) {
+        if (romOverride == null) return autoDetected;
+        String trimmed = romOverride.trim().toUpperCase(Locale.ROOT);
+        if (trimmed.isEmpty() || OVERRIDE_AUTO.equals(trimmed)) {
+            return autoDetected;
+        }
+        try {
+            RomFamily parsed = RomFamily.valueOf(trimmed);
+            return new DeviceCompatProfile(autoDetected.sdkInt, parsed, autoDetected.detail, true);
+        } catch (IllegalArgumentException ignored) {
+            return autoDetected;
+        }
     }
 
     /** Pure classification, unit-testable (14-arg compatibility overload). */
@@ -126,9 +167,13 @@ public final class DeviceCompatProfile {
         }
     }
 
-    /** Android 14+ (SDK 34) AOSP/One UI UDFPS overlay tends to swallow touches on the sensor. */
+    /** Android 14+ or OEM ROMs whose UDFPS overlay swallows touches on the sensor. */
     public boolean strictUdfpsTouchStealing() {
-        return sdkInt >= 34 || rom == RomFamily.ONE_UI;
+        return sdkInt >= 34
+            || rom == RomFamily.ONE_UI
+            || rom == RomFamily.HYPEROS_MIUI
+            || rom == RomFamily.OXYGEN_COLOR_OS
+            || rom == RomFamily.NOTHING_OS;
     }
 
     /** Smart default scanner type when the user has not explicitly chosen one yet. */
@@ -153,23 +198,25 @@ public final class DeviceCompatProfile {
             "fingerprint", "udfps", "отпечат", "biometric", "biometrics"));
         switch (rom) {
             case HYPEROS_MIUI:
-                k.addAll(Arrays.asList("gxzw", "miui_fod", "fod"));
+                k.addAll(Arrays.asList("gxzw", "miui_fod", "miui_keyguard", "fp_icon", "fod"));
                 break;
             case NOTHING_OS:
-                k.addAll(Arrays.asList("nt_udfps", "nothing", "fod"));
+                k.addAll(Arrays.asList("nt_udfps", "nothing_udfps", "nothing", "fod"));
                 break;
             case OXYGEN_COLOR_OS:
-                k.addAll(Arrays.asList("oplus", "fod"));
+                k.addAll(Arrays.asList("onscreenfingerprint", "oplus_fp", "oplus", "coloros", "fod"));
                 break;
             case ONE_UI:
-                k.addAll(Arrays.asList("sec_biometric", "sem_fingerprint", "knox", "fod", "samsung"));
+                k.addAll(Arrays.asList("sec_biometric", "sem_fingerprint", "biometricprompt", "knox", "fod", "samsung"));
                 break;
             case EVOLUTION_X:
             case PIXEL_AOSP:
             case LINEAGE_CUSTOM:
+                k.addAll(Arrays.asList("gxzw", "fod"));
+                break;
             case GENERIC:
             default:
-                k.addAll(Arrays.asList("gxzw", "fod"));
+                k.addAll(Arrays.asList("gxzw", "fod", "onscreenfingerprint", "sec_biometric"));
                 break;
         }
         return k;
@@ -193,8 +240,57 @@ public final class DeviceCompatProfile {
             || low.contains("сканир") || low.contains("прилож");
     }
 
+    public static String displayName(RomFamily rf, boolean isRu) {
+        switch (rf) {
+            case ONE_UI: return "Samsung One UI";
+            case PIXEL_AOSP: return "Google Pixel / Stock AOSP";
+            case EVOLUTION_X: return "Evolution X";
+            case NOTHING_OS: return "Nothing OS";
+            case HYPEROS_MIUI: return "Xiaomi HyperOS / MIUI";
+            case OXYGEN_COLOR_OS: return "OxygenOS / ColorOS / Realme UI";
+            case LINEAGE_CUSTOM: return "LineageOS / crDroid / Custom AOSP";
+            case GENERIC:
+            default:
+                return isRu ? "Другая прошивка (Generic Android)" : "Other ROM (Generic Android)";
+        }
+    }
+
+    public static String shortName(RomFamily rf, boolean isRu) {
+        switch (rf) {
+            case ONE_UI: return "One UI";
+            case PIXEL_AOSP: return "Pixel / AOSP";
+            case EVOLUTION_X: return "Evolution X";
+            case NOTHING_OS: return "Nothing OS";
+            case HYPEROS_MIUI: return "HyperOS / MIUI";
+            case OXYGEN_COLOR_OS: return "Oxygen / ColorOS";
+            case LINEAGE_CUSTOM: return "Lineage / Custom";
+            case GENERIC:
+            default:
+                return isRu ? "Generic" : "Generic";
+        }
+    }
+
+    public String displayName(boolean isRu) {
+        return displayName(this.rom, isRu);
+    }
+
+    public String shortName(boolean isRu) {
+        return shortName(this.rom, isRu);
+    }
+
+    public String shortSummary(boolean isRu) {
+        boolean ultra = defaultScannerType() == TouchDetectorOverlayService.SCANNER_ULTRASONIC;
+        if (isRu) {
+            return (ultra ? "Сканер по умолчанию: Ультразвук" : "Сканер по умолчанию: Оптика")
+                + (strictUdfpsTouchStealing() ? " • Усиленный перехват разблокировки" : " • Стандартный режим");
+        }
+        return (ultra ? "Default scanner: Ultrasonic" : "Default scanner: Optical")
+            + (strictUdfpsTouchStealing() ? " • Enhanced unlock transition" : " • Standard mode");
+    }
+
     public String describe() {
         return "Android SDK " + sdkInt + " (" + Build.VERSION.RELEASE + "), ROM=" + rom
+            + (isManualOverride ? " [MANUAL]" : " [AUTO]")
             + ", strictUdfps=" + strictUdfpsTouchStealing() + ", " + detail
             + ", device=" + Build.MANUFACTURER + "/" + Build.BRAND + "/" + Build.DEVICE;
     }
