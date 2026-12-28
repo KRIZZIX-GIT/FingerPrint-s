@@ -312,6 +312,16 @@ public class MainActivity extends Activity {
         iconRowLp.topMargin = dp(8);
         topCard.addView(iconRow, iconRowLp);
 
+        // Contextual 3rd hero row: only visible while the "Emoji" animation is selected.
+        TextView[] emojiSub = new TextView[1];
+        emojiSettingsRow = HomeUi.heroRow(this, "✨", tr("Настройка анимации", "Animation settings"), emojiSub);
+        emojiSettingsSubtitle = emojiSub[0];
+        emojiSettingsRow.setOnClickListener(v -> showEmojiBurstDialog());
+        emojiSettingsRow.setVisibility(animMode == LiquidDropView.MODE_EMOJI ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams emojiRowLp = new LinearLayout.LayoutParams(-1, -2);
+        emojiRowLp.topMargin = dp(8);
+        topCard.addView(emojiSettingsRow, emojiRowLp);
+
         LinearLayout tiles = new LinearLayout(this);
         tiles.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout tilePos = HomeUi.tile(this, "⌖", tr("Позиция\nи размер", "Position\n& size"));
@@ -869,125 +879,136 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String emojiTrailName(int trail) {
+        if (trail == LiquidDropView.EMOJI_TRAIL_VORTEX) return tr("Вихрь", "Vortex");
+        if (trail == LiquidDropView.EMOJI_TRAIL_RISE) return tr("Вверх", "Rise");
+        return tr("Веер", "Fan");
+    }
+
+    private String emojiSettingsSummary() {
+        String set = prefs.getString("emoji_burst_set", LiquidDropView.DEFAULT_EMOJI_SET);
+        if (set == null || set.trim().isEmpty()) set = LiquidDropView.DEFAULT_EMOJI_SET;
+        int trail = prefs.getInt("emoji_trail", LiquidDropView.EMOJI_TRAIL_FAN);
+        return set.trim() + "  ·  " + emojiTrailName(trail) + "  ›";
+    }
+
+    private void applyEmojiBurst(String set, int trail) {
+        if (set == null || set.trim().isEmpty()) set = LiquidDropView.DEFAULT_EMOJI_SET;
+        prefs.edit()
+            .putString("emoji_burst_set", set.trim())
+            .putInt("emoji_trail", trail)
+            .apply();
+        PrefsHelper.mirrorCriticalToDeviceProtected(this);
+        emojiBurstSet = set.trim();
+        emojiTrail = trail;
+        previewDropView.setEmojiTrail(trail);
+        previewDropView.setEmojiBurstSet(set.trim());
+        refreshHomeSummaries();
+        previewDropView.triggerDrop(null);
+    }
+
+    /** Dark-glass editor for the "Emoji" animation: custom emoji set, quick presets and trajectory. */
     private void showEmojiBurstDialog() {
-        LinearLayout dialogBox = new LinearLayout(this);
-        dialogBox.setOrientation(LinearLayout.VERTICAL);
-        dialogBox.setPadding(dp(20), dp(14), dp(20), dp(6));
+        final HomeUi.Sheet sheet = new HomeUi.Sheet(this, tr("✨  Настройка анимации «Эмодзи»", "✨  \"Emoji\" animation settings"), tr("Закрыть", "Close"));
+        final String currentSet = prefs.getString("emoji_burst_set", LiquidDropView.DEFAULT_EMOJI_SET);
+        final int[] tempTrail = new int[] { prefs.getInt("emoji_trail", LiquidDropView.EMOJI_TRAIL_FAN) };
 
-        TextView trailLabel = new TextView(this);
-        trailLabel.setText(tr(tr("Траектория частиц:", "Particle trail:"), "Particle trail:"));
-        trailLabel.setTextColor(colOnSurfaceVariant);
-        trailLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-
-        final int[] tempTrail = new int[] { emojiTrail };
-        LinearLayout trailRow = new LinearLayout(this);
-        trailRow.setOrientation(LinearLayout.HORIZONTAL);
-        trailRow.setPadding(0, dp(6), 0, dp(12));
-
-        String[] trailNames = new String[] { tr("Веер", "Fan"), tr("Вихрь", "Vortex"), tr("Подъём", "Rise") };
-        final TextView[] trailBtns = new TextView[3];
-        for (int i = 0; i < 3; i++) {
-            final int idx = i;
-            TextView tb = new TextView(this);
-            tb.setText(trailNames[i]);
-            tb.setGravity(Gravity.CENTER);
-            tb.setPadding(dp(10), dp(8), dp(10), dp(8));
-            tb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            tb.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            tb.setOnClickListener(v -> {
-                tempTrail[0] = idx;
-                for (int j = 0; j < 3; j++) {
-                    boolean sel = (j == tempTrail[0]);
-                    trailBtns[j].setBackground(createRoundedBg(
-                        sel ? colSecondaryContainer : withAlpha(colSurface, 180),
-                        dp(16), sel ? 0 : dp(1), withAlpha(colOutline, 50)
-                    ));
-                    trailBtns[j].setTextColor(sel ? colOnSecondaryContainer : colOnSurfaceVariant);
-                }
-            });
-            trailBtns[i] = tb;
-            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (i < 2) tLp.rightMargin = dp(6);
-            trailRow.addView(tb, tLp);
-        }
-        for (int j = 0; j < 3; j++) {
-            boolean sel = (j == tempTrail[0]);
-            trailBtns[j].setBackground(createRoundedBg(
-                sel ? colSecondaryContainer : withAlpha(colSurface, 180),
-                dp(16), sel ? 0 : dp(1), withAlpha(colOutline, 50)
-            ));
-            trailBtns[j].setTextColor(sel ? colOnSecondaryContainer : colOnSurfaceVariant);
-        }
-
-        TextView presetLabel = new TextView(this);
-        presetLabel.setText(tr(tr("Готовые наборы:", "Presets:"), "Presets:"));
-        presetLabel.setTextColor(colOnSurfaceVariant);
-        presetLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-
-        EditText input = new EditText(this);
-        input.setText(emojiBurstSet);
-        input.setHint("👻 ✨ ✦ 💫 🫧");
+        sheet.add(HomeUi.sectionLabel(this, tr("Свои эмодзи (через пробел или подряд)", "Your emojis (space-separated or continuous)")), 6);
+        final android.widget.EditText input = new android.widget.EditText(this);
+        input.setText(currentSet == null || currentSet.trim().isEmpty() ? LiquidDropView.DEFAULT_EMOJI_SET : currentSet);
+        input.setHint(LiquidDropView.DEFAULT_EMOJI_SET);
+        input.setHintTextColor(HomeUi.SUB);
+        input.setTextColor(HomeUi.TEXT);
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         input.setGravity(Gravity.CENTER);
+        input.setSingleLine(true);
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setBackground(HomeUi.shape(this, HomeUi.TILE, 16, HomeUi.TILE_STROKE, 1));
         input.setSelection(input.getText().length());
+        sheet.add(input, 2);
 
-        LinearLayout presetRow = new LinearLayout(this);
-        presetRow.setOrientation(LinearLayout.HORIZONTAL);
-        presetRow.setPadding(0, dp(6), 0, dp(4));
-
-        String[] presets = new String[] { "👻 ✨ ✦", "🔥 ⚡ 💥", "❄️ 💎 ✧", "🖤 🕷️ 🌙" };
-        for (String pr : presets) {
-            TextView pb = new TextView(this);
-            pb.setText(pr);
+        sheet.add(HomeUi.sectionLabel(this, tr("Готовые наборы", "Quick presets")), 12);
+        String[] presets = new String[] { "👻 ✨ ✦ 💫 🫧", "🔥 ⚡ 💥 ✨", "🌸 🦋 ✨ 💗", "❄️ 💎 ✦ 🩵", "💀 👾 ⚡ 🟣" };
+        LinearLayout presetRow = null;
+        for (int i = 0; i < presets.length; i++) {
+            if (i % 3 == 0) {
+                presetRow = HomeUi.hrow(this);
+                sheet.add(presetRow, i == 0 ? 2 : 6);
+            }
+            final String pr = presets[i];
+            TextView pb = HomeUi.text(this, pr, 14, HomeUi.TEXT, false);
             pb.setGravity(Gravity.CENTER);
-            pb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            pb.setPadding(dp(6), dp(8), dp(6), dp(8));
-            pb.setBackground(createRoundedBg(withAlpha(colSurface, 180), dp(14), dp(1), withAlpha(colOutline, 50)));
-            pb.setTextColor(colOnSurface);
+            pb.setSingleLine(true);
+            pb.setBackground(HomeUi.ripple(this, HomeUi.TILE, 14, HomeUi.TILE_STROKE, 1));
+            pb.setClickable(true);
+            pb.setMinHeight(dp(42));
             pb.setOnClickListener(v -> {
                 input.setText(pr);
                 input.setSelection(input.getText().length());
             });
-            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            pLp.rightMargin = dp(4);
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+            if (i % 3 != 0) pLp.leftMargin = dp(6);
             presetRow.addView(pb, pLp);
         }
+        // Pad the last row so the two remaining chips keep the same width as the first row.
+        if (presetRow != null && presets.length % 3 != 0) {
+            for (int k = presets.length % 3; k < 3; k++) {
+                LinearLayout.LayoutParams pad = new LinearLayout.LayoutParams(0, dp(42), 1f);
+                pad.leftMargin = dp(6);
+                presetRow.addView(new View(this), pad);
+            }
+        }
 
-        dialogBox.addView(trailLabel);
-        dialogBox.addView(trailRow);
-        dialogBox.addView(presetLabel);
-        dialogBox.addView(presetRow);
-        dialogBox.addView(input);
+        sheet.add(HomeUi.sectionLabel(this, tr("Траектория частиц", "Particle trajectory")), 12);
+        LinearLayout trailRow = HomeUi.hrow(this);
+        String[] trailNames = new String[] { tr("Веер", "Fan"), tr("Вихрь", "Vortex"), tr("Вверх", "Rise") };
+        final TextView[] trailBtns = new TextView[3];
+        final Runnable paintTrail = () -> {
+            for (int j = 0; j < 3; j++) {
+                boolean sel = j == tempTrail[0];
+                trailBtns[j].setBackground(HomeUi.ripple(this, sel ? HomeUi.ACCENT : HomeUi.TILE, 16, sel ? HomeUi.ACCENT : HomeUi.TILE_STROKE, 1));
+                trailBtns[j].setTextColor(sel ? HomeUi.ON_ACCENT : HomeUi.TEXT);
+            }
+        };
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            TextView tb = HomeUi.pillButton(this, trailNames[i], false);
+            tb.setOnClickListener(v -> {
+                tempTrail[0] = idx;
+                paintTrail.run();
+                previewDropView.setEmojiTrail(idx);
+                previewDropView.triggerDrop(null);
+            });
+            trailBtns[i] = tb;
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+            if (i > 0) tLp.leftMargin = dp(6);
+            trailRow.addView(tb, tLp);
+        }
+        paintTrail.run();
+        sheet.add(trailRow, 2);
 
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Настройка режима «Эмодзи»")
-            .setView(dialogBox)
-            .setPositiveButton(tr("Применить", "Apply"), (d, w) -> {
-                String val = input.getText().toString().trim();
-                if (val.isEmpty()) val = LiquidDropView.DEFAULT_EMOJI_SET;
-                emojiBurstSet = val;
-                emojiTrail = tempTrail[0];
-                animMode = LiquidDropView.MODE_EMOJI;
-                updateChipStyles();
-                previewDropView.setAnimMode(animMode);
-                previewDropView.setEmojiTrail(emojiTrail);
-                previewDropView.setEmojiBurstSet(emojiBurstSet);
-                previewDropView.triggerDrop(null);
-                savePrefs();
-            })
-            .setNeutralButton(tr("Сток (👻 ✨)", "Default (👻 ✨)"), (d, w) -> {
-                emojiBurstSet = LiquidDropView.DEFAULT_EMOJI_SET;
-                emojiTrail = LiquidDropView.EMOJI_TRAIL_FAN;
-                animMode = LiquidDropView.MODE_EMOJI;
-                updateChipStyles();
-                previewDropView.setAnimMode(animMode);
-                previewDropView.setEmojiTrail(emojiTrail);
-                previewDropView.setEmojiBurstSet(emojiBurstSet);
-                previewDropView.triggerDrop(null);
-                savePrefs();
-            })
-            .setNegativeButton(tr("Отмена", "Cancel"), null)
-            .show();
+        LinearLayout actions = HomeUi.hrow(this);
+        TextView reset = HomeUi.pillButton(this, tr("Сброс", "Reset"), false);
+        TextView apply = HomeUi.pillButton(this, tr("Применить", "Apply"), true);
+        reset.setOnClickListener(v -> {
+            sheet.dialog.dismiss();
+            applyEmojiBurst(LiquidDropView.DEFAULT_EMOJI_SET, LiquidDropView.EMOJI_TRAIL_FAN);
+        });
+        apply.setOnClickListener(v -> {
+            sheet.dialog.dismiss();
+            applyEmojiBurst(input.getText().toString(), tempTrail[0]);
+        });
+        LinearLayout.LayoutParams a1 = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        a1.rightMargin = dp(8);
+        actions.addView(reset, a1);
+        actions.addView(apply, new LinearLayout.LayoutParams(0, dp(48), 2f));
+        sheet.add(actions, 14);
+        sheet.dialog.setOnDismissListener(d -> {
+            // Restore the saved trajectory if the sheet was closed without applying.
+            previewDropView.setEmojiTrail(prefs.getInt("emoji_trail", LiquidDropView.EMOJI_TRAIL_FAN));
+            refreshHomeSummaries();
+        });
+        sheet.show(0.15f);
     }
 
     private void showInstructionDialog() {
@@ -1782,6 +1803,8 @@ public class MainActivity extends Activity {
     // ==================== Compact home summaries & popup sheets ====================
 
     private TextView catalogSubtitle;
+    private LinearLayout emojiSettingsRow;
+    private TextView emojiSettingsSubtitle;
     private TextView iconSubtitle;
     private HomeUi.Sheet positionSheet;
     private Runnable positionRefresh;
@@ -1806,6 +1829,10 @@ public class MainActivity extends Activity {
             catalogSubtitle.setText(e.title(isRussianUi()) + "   ·   " + e.category.title(isRussianUi()));
         }
         if (iconSubtitle != null) iconSubtitle.setText(iconStateText());
+        if (emojiSettingsRow != null) {
+            emojiSettingsRow.setVisibility(animMode == LiquidDropView.MODE_EMOJI ? View.VISIBLE : View.GONE);
+            if (emojiSettingsSubtitle != null) emojiSettingsSubtitle.setText(emojiSettingsSummary());
+        }
         if (positionRefresh != null && positionSheet != null && positionSheet.dialog.isShowing()) {
             positionRefresh.run();
         }
