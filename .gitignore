@@ -18,3 +18,11 @@ out/
 *.aab
 *.keystore
 *.jks
+platform-tools/
+*.exe
+*.dll
+*.zip
+build/
+app/build/
+.gradle/
+.kotlin/

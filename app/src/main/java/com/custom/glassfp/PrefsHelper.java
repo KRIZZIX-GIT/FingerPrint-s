@@ -49,8 +49,6 @@ public final class PrefsHelper {
             SharedPreferences dst = ctx.createDeviceProtectedStorageContext()
                 .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE);
             SharedPreferences.Editor ed = dst.edit();
-            ed.putBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE,
-                src.getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false));
             ed.putBoolean(TouchDetectorOverlayService.PREF_UNLOCK_FALLBACK,
                 src.getBoolean(TouchDetectorOverlayService.PREF_UNLOCK_FALLBACK, true));
             ed.putInt("pos_x", src.getInt("pos_x", 540));

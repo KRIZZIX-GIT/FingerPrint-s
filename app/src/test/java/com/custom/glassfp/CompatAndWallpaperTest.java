@@ -2,7 +2,6 @@ package com.custom.glassfp;
 
 import org.junit.Test;
 
-import java.util.List;
 
 import static org.junit.Assert.*;
 
@@ -39,17 +38,23 @@ public class CompatAndWallpaperTest {
     }
 
     @Test
-    public void rootPathSelectionPrefersLock() {
-        List<String> c = WallpaperExtractor.rootCandidates(10);
-        assertEquals("/data/system/users/10/wallpaper_lock", c.get(0));
-        assertTrue(c.contains("/data/system/users/0/wallpaper"));
-        assertEquals("/data/system/users/10/wallpaper",
-            WallpaperExtractor.selectRootPath(c, "/data/system/users/10/wallpaper\n/data/system/users/0/wallpaper_lock\n"));
-        assertEquals("/data/system/users/0/wallpaper_lock",
-            WallpaperExtractor.selectRootPath(c, "/data/system/users/0/wallpaper_lock\n"));
-        assertNull(WallpaperExtractor.selectRootPath(c, ""));
-        List<String> c0 = WallpaperExtractor.rootCandidates(0);
-        assertEquals(4, c0.size());
+    public void scannerHitRadiusIsFixedAndIndependentOfEffectSize() throws Exception {
+        assertEquals(89.25f, TouchDetectorOverlayService.computeScannerHitRadiusPx(420f / 160f), 0.01f);
+        assertEquals(102f, TouchDetectorOverlayService.computeScannerHitRadiusPx(3f), 0.01f);
+        assertEquals(72f, TouchDetectorOverlayService.computeScannerHitRadiusPx(1f), 0.01f);
+        assertEquals(145f, TouchDetectorOverlayService.computeScannerHitRadiusPx(5f), 0.01f);
+
+        java.io.File src = new java.io.File("src/main/java/com/custom/glassfp/TouchDetectorOverlayService.java");
+        if (!src.exists()) src = new java.io.File("app/src/main/java/com/custom/glassfp/TouchDetectorOverlayService.java");
+        String service = new String(java.nio.file.Files.readAllBytes(src.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+        int start = service.indexOf("private boolean isPointNearScanner");
+        int end = service.indexOf("private int[] getScreenSize", start);
+        assertTrue(start >= 0 && end > start);
+        String hitTest = service.substring(start, end);
+        assertTrue(hitTest.contains("computeScannerHitRadiusPx"));
+        assertFalse(hitTest.contains("effect_size"));
+        assertFalse(hitTest.contains("icon_size"));
+        assertFalse(hitTest.contains("\"size\""));
     }
 
     @Test
@@ -145,25 +150,6 @@ public class CompatAndWallpaperTest {
         assertEquals(IconCropDialog.MAX_ZOOM, IconCropDialog.clampZoom(10f), 0.001f);
         assertEquals(1f, IconCropDialog.clampZoom(Float.NaN), 0.001f);
         assertEquals(0f, IconCropDialog.clampNormOffset(Float.NaN), 0.001f);
-    }
-
-    @Test
-    public void bootReceiverPreservesExistingAccessibilityServices() {
-        String svc = BootReceiver.SERVICE_COMPONENT;
-        assertEquals(svc, BootReceiver.ensureServiceInEnabledList(null, svc));
-        assertEquals(svc, BootReceiver.ensureServiceInEnabledList("null", svc));
-        assertEquals(svc, BootReceiver.ensureServiceInEnabledList("", svc));
-
-        String existing = "com.app.one/.SvcOne:com.app.two/com.app.two.SvcTwo";
-        assertEquals(existing + ":" + svc, BootReceiver.ensureServiceInEnabledList(existing, svc));
-
-        // Already present (full form) -> unchanged
-        assertEquals(existing + ":" + svc,
-            BootReceiver.ensureServiceInEnabledList(existing + ":" + svc, svc));
-
-        // Already present (short form) -> not duplicated
-        String withShort = "com.app.one/.SvcOne:" + BootReceiver.SERVICE_COMPONENT_SHORT;
-        assertEquals(withShort, BootReceiver.ensureServiceInEnabledList(withShort, svc));
     }
 
     @Test

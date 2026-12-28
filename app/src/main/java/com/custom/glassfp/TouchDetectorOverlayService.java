@@ -43,9 +43,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     public static final int SCANNER_OPTICAL = 0;
     public static final int SCANNER_ULTRASONIC = 1;
-    private static final String ROOT_TAG = "GlassFP-RootTouch";
-    public static final String PREF_ROOT_MODE = "root_mode_enabled";
+    private static final String LOG_TAG = "GlassFP";
     public static final String PREF_UNLOCK_FALLBACK = "unlock_fallback_enabled";
+    public static final String ACTION_REFRESH_STATE = "com.custom.glassfp.ACTION_REFRESH_STATE";
 
     private static final long WALLPAPER_SYNC_MS = 60_000L;
     private static final long TOUCH_COOLDOWN_MS = 650L;
@@ -63,7 +63,6 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private LiquidDropView iconOverlayView;
     private boolean iconOverlayAttached = false;
     private View touchWatcher;
-    private RootTouchMonitor rootTouchMonitor;
     private DeviceCompatProfile compatProfile = null;
 
     private DeviceCompatProfile profile() {
@@ -105,7 +104,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private final Runnable recheckIconOverlayRunnable = () -> {
         if (isLocked() && isScreenOn() && !blockedByNonFp && !animActive) {
             if (iconOverlayView == null || !iconOverlayAttached || !iconOverlayView.isAttachedToWindow()) {
-                Log.i(ROOT_TAG, "iconOverlay watchdog: re-mounting missing lockscreen icon");
+                Log.i(LOG_TAG, "iconOverlay watchdog: re-mounting missing lockscreen icon");
                 unmountIconOverlay();
                 syncIconOverlay();
             }
@@ -133,7 +132,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             lastDisplayState = state;
             if (wasOffOrDoze && state == Display.STATE_ON) {
                 if (prevLocked && !isLocked() && !unlockHandled && !blockedByNonFp) {
-                    Log.i(ROOT_TAG, "DisplayListener: instant AOD/Doze -> STATE_ON unlock detected");
+                    Log.i(LOG_TAG, "DisplayListener: instant AOD/Doze -> STATE_ON unlock detected");
                     onUnlocked();
                 } else if (isLocked() && !animActive) {
                     mountTouchWatcher();
@@ -180,7 +179,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     // Instant AOD / screen-off ultrasonic unlock (e.g. Samsung One UI):
                     // device is already unlocked by the time ACTION_SCREEN_ON arrives.
                     if (!lockedNow && wasLocked && !wasUnlockHandled && !wasBlocked) {
-                        Log.i(ROOT_TAG, "ACTION_SCREEN_ON: instant AOD/ultrasonic unlock detected");
+                        Log.i(LOG_TAG, "ACTION_SCREEN_ON: instant AOD/ultrasonic unlock detected");
                         onUnlocked();
                         syncWallpaper();
                         break;
@@ -189,7 +188,6 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     resetState(lockedNow);
                     if (prevLocked) {
                         mountTouchWatcher();
-                        syncRootMonitor();
                         if (recentAodTouch) {
                             scannerTouched = true;
                             lastTouchMs = prevTouchTime;
@@ -201,7 +199,6 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     } else {
                         unmountTouchWatcher();
                         unmountIconOverlay();
-                        syncRootMonitor();
                         destroyOverlay("screen-on-unlocked");
                     }
                     syncWallpaper();
@@ -213,26 +210,25 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     unmountTouchWatcher();
                     unmountIconOverlay();
                     destroyOverlay("screen-off");
-                    // isKeyguardLocked() can still report false for a short time right after
-                    // screen off, so don't gate the root monitor on it here. SCREEN_ON / unlock
-                    // stops it again if the device turns out to be unlocked.
-                    if (rootTouchMonitor != null) {
-                        if (isRootModeEnabled()) {
-                            rootTouchMonitor.start();
-                        } else {
-                            rootTouchMonitor.stop();
-                        }
-                    }
                     break;
                 case Intent.ACTION_USER_PRESENT:
                     onUnlocked();
                     break;
-                case Intent.ACTION_USER_UNLOCKED:
-                    Log.i(ROOT_TAG, "ACTION_USER_UNLOCKED: reloading prefs, wallpaper & overlays");
+                case ACTION_REFRESH_STATE:
                     registerPrefsListener();
                     loadWallpaperFromDisk();
                     syncWallpaper();
-                    syncRootMonitor();
+                    if (isLocked()) {
+                        mountTouchWatcher();
+                        syncIconOverlay();
+                        scheduleIconOverlayWatchdog();
+                    }
+                    break;
+                case Intent.ACTION_USER_UNLOCKED:
+                    Log.i(LOG_TAG, "ACTION_USER_UNLOCKED: reloading prefs, wallpaper & overlays");
+                    registerPrefsListener();
+                    loadWallpaperFromDisk();
+                    syncWallpaper();
                     syncIconOverlay();
                     break;
             }
@@ -280,6 +276,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         filter.addAction(Intent.ACTION_USER_PRESENT);
         filter.addAction(Intent.ACTION_USER_UNLOCKED);
         filter.addAction(Intent.ACTION_WALLPAPER_CHANGED);
+        filter.addAction(ACTION_REFRESH_STATE);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
         } else {
@@ -291,17 +288,15 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         compatProfile = DeviceCompatProfile.resolve(this);
         compatProfile.log();
-        Log.i(ROOT_TAG, "service connected: rootMode=" + isRootModeEnabled()
+        Log.i(LOG_TAG, "service connected: non-root edition"
             + " unlockFallback=" + PrefsHelper.getPrefs(this).getBoolean(PREF_UNLOCK_FALLBACK, true));
 
-        rootTouchMonitor = new RootTouchMonitor(this, wm, this::onRootTouchDown);
         registerPrefsListener();
 
         resetState(isLocked());
         if (prevLocked) {
             mountTouchWatcher();
         }
-        syncRootMonitor();
         syncIconOverlay();
     }
 
@@ -312,9 +307,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 try { sp.unregisterOnSharedPreferenceChangeListener(prefListener); } catch (Throwable ignored) {}
             }
             prefListener = (sharedPreferences, key) -> {
-                if (PREF_ROOT_MODE.equals(key)) {
-                    uiHandler.post(this::syncRootMonitor);
-                } else if (DeviceCompatProfile.PREF_ROM_OVERRIDE.equals(key)) {
+                if (DeviceCompatProfile.PREF_ROM_OVERRIDE.equals(key)) {
                     uiHandler.post(() -> {
                         compatProfile = DeviceCompatProfile.resolve(TouchDetectorOverlayService.this);
                         compatProfile.log();
@@ -341,59 +334,17 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         return km != null && km.isKeyguardLocked();
     }
 
-    private boolean isRootModeEnabled() {
-        return PrefsHelper.getPrefs(this).getBoolean(PREF_ROOT_MODE, false);
-    }
-
-    private void syncRootMonitor() {
-        if (rootTouchMonitor == null) return;
-        if (isRootModeEnabled() && isLocked()) {
-            rootTouchMonitor.start();
-        } else {
-            rootTouchMonitor.stop();
-        }
-    }
-
-    private void onRootTouchDown(float screenX, float screenY) {
-        SharedPreferences sp = PrefsHelper.getPrefs(this);
-        int cx = sp.getInt("pos_x", 540);
-        int cy = sp.getInt("pos_y", 1750);
-        int legacySize = sp.getInt("size", 260);
-        int iconSize = sp.getInt("icon_size", legacySize);
-        float radius = Math.max(260f, iconSize * 1.45f);
-        boolean near = Math.hypot(screenX - cx, screenY - cy) <= radius;
-        Log.i(ROOT_TAG, "root touch (" + Math.round(screenX) + "," + Math.round(screenY) + ") zone center=("
-            + cx + "," + cy + ") radius=" + Math.round(radius) + " near=" + near
-            + " locked=" + isLocked() + " screenOn=" + isScreenOn() + " blockedByNonFp=" + blockedByNonFp);
-        if (!near) return;
-        uiHandler.post(() -> {
-            if (!isLocked()) {
-                Log.i(ROOT_TAG, "root touch ignored: keyguard not locked");
-                return;
-            }
-            if (blockedByNonFp) {
-                // A real finger landed inside the calibrated scanner zone, so stale
-                // "face"/PIN status events must not suppress the fingerprint animation.
-                Log.i(ROOT_TAG, "clearing blockedByNonFp for scanner-zone root touch");
-                blockedByNonFp = false;
-            }
-            scannerTouched = true;
-            lastTouchMs = SystemClock.uptimeMillis();
-            if (isScreenOn()) {
-                onLockscreenTouch();
-            } else {
-                Log.i(ROOT_TAG, "screen off/AOD: root touch remembered until SCREEN_ON");
-            }
-        });
+    /** Fixed physical scanner radius; independent of animation and custom icon sizes. */
+    static float computeScannerHitRadiusPx(float density) {
+        if (!(density > 0f)) density = 2.625f;
+        return Math.max(72f, Math.min(145f, 34f * density));
     }
 
     private boolean isPointNearScanner(float x, float y) {
         SharedPreferences sp = PrefsHelper.getPrefs(this);
         int cx = sp.getInt("pos_x", 540);
         int cy = sp.getInt("pos_y", 1750);
-        int legacySize = sp.getInt("size", 260);
-        int iconSize = sp.getInt("icon_size", legacySize);
-        float radius = Math.max(260f, iconSize * 1.45f);
+        float radius = computeScannerHitRadiusPx(getResources().getDisplayMetrics().density);
         return Math.hypot(x - cx, y - cy) <= radius;
     }
 
@@ -459,7 +410,13 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             params.y = 0;
             params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
 
-            wm.addView(touchWatcher, params);
+            try {
+                wm.addView(touchWatcher, params);
+            } catch (Throwable first) {
+                if (!Settings.canDrawOverlays(this)) throw first;
+                params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+                wm.addView(touchWatcher, params);
+            }
         } catch (Throwable t) {
             touchWatcher = null;
         }
@@ -543,18 +500,18 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 wm.addView(view, params);
                 iconOverlayView = view;
                 iconOverlayAttached = true;
-                Log.i(ROOT_TAG, "iconOverlay attached (a11y) type=" + iconType + " at (" + cx + "," + cy + ") size=" + iconSize);
+                Log.i(LOG_TAG, "iconOverlay attached (a11y) type=" + iconType + " at (" + cx + "," + cy + ") size=" + iconSize);
             } catch (Throwable firstErr) {
                 if (Settings.canDrawOverlays(this)) {
                     params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
                     wm.addView(view, params);
                     iconOverlayView = view;
                     iconOverlayAttached = true;
-                    Log.i(ROOT_TAG, "iconOverlay attached (app-overlay) type=" + iconType + " at (" + cx + "," + cy + ")");
+                    Log.i(LOG_TAG, "iconOverlay attached (app-overlay) type=" + iconType + " at (" + cx + "," + cy + ")");
                 }
             }
         } catch (Throwable t) {
-            Log.w(ROOT_TAG, "mountIconOverlay failed: " + t.getMessage());
+            Log.w(LOG_TAG, "mountIconOverlay failed: " + t.getMessage());
             iconOverlayView = null;
             iconOverlayAttached = false;
         }
@@ -573,7 +530,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private void onLockscreenTouch() {
         long now = SystemClock.uptimeMillis();
         if (!isScreenOn() || !isLocked() || blockedByNonFp) {
-            Log.i(ROOT_TAG, "onLockscreenTouch rejected: screenOn=" + isScreenOn() + " locked=" + isLocked()
+            Log.i(LOG_TAG, "onLockscreenTouch rejected: screenOn=" + isScreenOn() + " locked=" + isLocked()
                 + " blockedByNonFp=" + blockedByNonFp);
             destroyOverlay("lockscreen-touch-rejected");
             return;
@@ -592,16 +549,13 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private void onUnlocked() {
         if (unlockHandled) return;
-        Log.i(ROOT_TAG, "onUnlocked: animActive=" + animActive + " attached=" + isAttached
+        Log.i(LOG_TAG, "onUnlocked: animActive=" + animActive + " attached=" + isAttached
             + " scannerTouched=" + scannerTouched + " blockedByNonFp=" + blockedByNonFp
             + " sinceTouchMs=" + (lastTouchMs > 0L ? (SystemClock.uptimeMillis() - lastTouchMs) : -1L));
         unlockHandled = true;
         prevLocked = false;
         unmountTouchWatcher();
         unmountIconOverlay();
-        if (rootTouchMonitor != null) {
-            rootTouchMonitor.stop();
-        }
         uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
 
         boolean recentScanner = scannerTouched
@@ -611,12 +565,12 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             return;
         }
         if (blockedByNonFp) {
-            Log.i(ROOT_TAG, "onUnlocked: ignoring blockedByNonFp because scanner touch is recent/active");
+            Log.i(LOG_TAG, "onUnlocked: ignoring blockedByNonFp because scanner touch is recent/active");
             blockedByNonFp = false;
         }
 
         if (isAttached && dropView != null && dropView.isRunning()) {
-            Log.i(ROOT_TAG, "onUnlocked: continuing animation onto home screen");
+            Log.i(LOG_TAG, "onUnlocked: continuing animation onto home screen");
             dropView.onUnlockTransition();
             return;
         }
@@ -627,7 +581,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         // Default true everywhere; on Android 14-16 strict UDFPS profiles the fallback is essential
         // for non-root users because the UDFPS overlay swallows the initial touch.
         boolean unlockFallback = sp.getBoolean(PREF_UNLOCK_FALLBACK, true)
-            || (!isRootModeEnabled() && profile().strictUdfpsTouchStealing());
+            || profile().strictUdfpsTouchStealing();
 
         if (recentTouch && !animActive) {
             playAnimation(false);
@@ -662,6 +616,12 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private boolean isNonRootFingerprintSignal(AccessibilityEvent event, int type, String cls, String desc) {
         if (!isScreenOn() || !isLocked()) return false;
         String txt = eventText(event);
+        String message = (desc + " " + txt).toLowerCase(Locale.ROOT);
+        if (message.contains("not recognized") || message.contains("try again")
+            || message.contains("не распознан") || message.contains("попробуйте")
+            || message.contains("too fast") || message.contains("слишком быстро")) {
+            return false;
+        }
         DeviceCompatProfile p = profile();
         boolean fpView = p.matchesFingerprintKeyword(cls) || p.matchesFingerprintKeyword(desc)
             || p.matchesFingerprintKeyword(txt);
@@ -740,10 +700,10 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         if (pkg.contains("camera") || pkg.contains("com.google.android.googlecamera")) {
             if (hasRecentScannerTouch()) {
-                Log.i(ROOT_TAG, "camera event ignored during recent scanner touch: type=" + type + " pkg=" + pkg);
+                Log.i(LOG_TAG, "camera event ignored during recent scanner touch: type=" + type + " pkg=" + pkg);
                 return;
             }
-            Log.i(ROOT_TAG, "blocked by camera: type=" + type + " pkg=" + pkg + " cls=" + cls);
+            Log.i(LOG_TAG, "blocked by camera: type=" + type + " pkg=" + pkg + " cls=" + cls);
             blockedByNonFp = true;
             unmountIconOverlay();
             if (animActive) destroyOverlay("camera");
@@ -768,11 +728,11 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         if (textChangedInField || clickedCredentialKey) {
             if (hasRecentScannerTouch()) {
-                Log.i(ROOT_TAG, "credential event ignored during recent scanner touch: type=" + type
+                Log.i(LOG_TAG, "credential event ignored during recent scanner touch: type=" + type
                     + " pkg=" + pkg + " cls=" + cls + " desc=" + desc);
                 return;
             }
-            Log.i(ROOT_TAG, "blocked by PIN/password/pattern input: type=" + type
+            Log.i(LOG_TAG, "blocked by PIN/password/pattern input: type=" + type
                 + " pkg=" + pkg + " cls=" + cls + " desc=" + desc);
             blockedByNonFp = true;
             unmountIconOverlay();
@@ -794,11 +754,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 unlockHandled = false;
                 blockedByNonFp = false;
             }
-            if (isRootModeEnabled() && rootTouchMonitor != null && !rootTouchMonitor.isRunning()) {
-                rootTouchMonitor.start();
-            }
             detectNonFingerprintEvent(event);
             if (blockedByNonFp) {
+                prevLocked = true;
                 return;
             }
             if (touchWatcher == null && !animActive) {
@@ -817,7 +775,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             String cls = event.getClassName() != null ? event.getClassName().toString().toLowerCase(Locale.ROOT) : "";
             String desc = event.getContentDescription() != null ? event.getContentDescription().toString().toLowerCase(Locale.ROOT) : "";
             if (isNonRootFingerprintSignal(event, type, cls, desc)) {
-                Log.i(ROOT_TAG, "non-root fingerprint signal: type=" + type + " pkg=" + event.getPackageName()
+                Log.i(LOG_TAG, "non-root fingerprint signal: type=" + type + " pkg=" + event.getPackageName()
                     + " cls=" + cls + " desc=" + desc);
                 blockedByNonFp = false;
                 scannerTouched = true;
@@ -836,7 +794,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             CharSequence pkgCs = event.getPackageName();
             String pkg = pkgCs != null ? pkgCs.toString() : "";
             if (!pkg.isEmpty() && !pkg.equals("com.android.systemui") && !isLocked()) {
-                Log.i(ROOT_TAG, "unlock detected via window change to " + pkg);
+                Log.i(LOG_TAG, "unlock detected via window change to " + pkg);
                 onUnlocked();
                 return;
             }
@@ -850,11 +808,11 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private void playAnimation(boolean requireLocked) {
         if ((requireLocked && (!isScreenOn() || !isLocked())) || blockedByNonFp) {
-            Log.i(ROOT_TAG, "playAnimation skipped: requireLocked=" + requireLocked + " screenOn=" + isScreenOn()
+            Log.i(LOG_TAG, "playAnimation skipped: requireLocked=" + requireLocked + " screenOn=" + isScreenOn()
                 + " locked=" + isLocked() + " blockedByNonFp=" + blockedByNonFp);
             return;
         }
-        Log.i(ROOT_TAG, "playAnimation: requireLocked=" + requireLocked + " attached=" + isAttached);
+        Log.i(LOG_TAG, "playAnimation: requireLocked=" + requireLocked + " attached=" + isAttached);
 
         lastAnimMs = SystemClock.uptimeMillis();
         final long gen = ++animGen;
@@ -939,7 +897,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         try {
             wm.addView(dropView, dropParams);
             isAttached = true;
-            Log.i(ROOT_TAG, "playAnimation: overlay attached (a11y) " + boxW + "x" + boxH + " at (" + left + "," + top + ")");
+            Log.i(LOG_TAG, "playAnimation: overlay attached (a11y) " + boxW + "x" + boxH + " at (" + left + "," + top + ")");
             dropView.triggerDrop(() -> onAnimationDone(gen));
         } catch (Throwable t) {
             if (Settings.canDrawOverlays(this)) {
@@ -947,15 +905,15 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     dropParams.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
                     wm.addView(dropView, dropParams);
                     isAttached = true;
-                    Log.i(ROOT_TAG, "playAnimation: overlay attached (app-overlay fallback) " + boxW + "x" + boxH);
+                    Log.i(LOG_TAG, "playAnimation: overlay attached (app-overlay fallback) " + boxW + "x" + boxH);
                     dropView.triggerDrop(() -> onAnimationDone(gen));
                     return;
                 } catch (Throwable t2) {
-                    Log.w(ROOT_TAG, "playAnimation: fallback addView failed", t2);
+                    Log.w(LOG_TAG, "playAnimation: fallback addView failed", t2);
                 }
             }
             animActive = false;
-            Log.w(ROOT_TAG, "playAnimation: addView failed", t);
+            Log.w(LOG_TAG, "playAnimation: addView failed", t);
             scheduleIconOverlayWatchdog();
         }
     }
@@ -973,7 +931,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private void destroyOverlay(String reason) {
         if (dropView != null || animActive) {
-            Log.i(ROOT_TAG, "destroyOverlay: reason=" + reason + " attached=" + isAttached + " locked=" + isLocked());
+            Log.i(LOG_TAG, "destroyOverlay: reason=" + reason + " attached=" + isAttached + " locked=" + isLocked());
         }
         animGen++;
         animActive = false;
@@ -1056,7 +1014,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
         bgPool.execute(() -> {
             try {
-                Bitmap ready = WallpaperExtractor.extractAndSave(this, WallpaperExtractor.rootModeEnabled(this));
+                Bitmap ready = WallpaperExtractor.extractAndSave(this);
                 if (ready == null) {
                     loadWallpaperFromDisk();
                     return;
@@ -1070,7 +1028,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     }
                 });
             } catch (Throwable t) {
-                Log.i(ROOT_TAG, "syncWallpaper failed: " + t);
+                Log.i(LOG_TAG, "syncWallpaper failed: " + t);
             }
         });
     }
@@ -1102,9 +1060,6 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     public boolean onUnbind(Intent intent) {
         unmountTouchWatcher();
         unmountIconOverlay();
-        if (rootTouchMonitor != null) {
-            rootTouchMonitor.stop();
-        }
         if (displayManager != null) {
             try { displayManager.unregisterDisplayListener(displayListener); } catch (Throwable ignored) {}
         }
@@ -1119,9 +1074,6 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         bgPool.shutdown();
         unmountTouchWatcher();
         unmountIconOverlay();
-        if (rootTouchMonitor != null) {
-            rootTouchMonitor.stop();
-        }
         if (prefListener != null) {
             try {
                 PrefsHelper.getPrefs(this)

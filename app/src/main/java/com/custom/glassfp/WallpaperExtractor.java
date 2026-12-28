@@ -8,27 +8,20 @@ import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.os.ParcelFileDescriptor;
-import android.os.Process;
 import android.util.Log;
 import android.view.WindowManager;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Extracts the current lockscreen wallpaper (falling back to the home/system wallpaper)
- * without requiring the user to upload a photo.
- *
- * Step A: WallpaperManager.getWallpaperFile(FLAG_LOCK) -> FLAG_SYSTEM -> getDrawable()/peekDrawable().
- * Step B: if root mode is enabled, read /data/system/users/<userId>/wallpaper_lock* via Magisk su.
+ * using WallpaperManager: FLAG_LOCK -> FLAG_SYSTEM -> getDrawable()/peekDrawable().
  */
 public final class WallpaperExtractor {
 
-    public static final String TAG = "GlassFP-RootTouch";
+    public static final String TAG = "GlassFP";
     public static final String SOURCE_FILE = "wallpaper_source.png";
 
     private WallpaperExtractor() {}
@@ -40,45 +33,6 @@ public final class WallpaperExtractor {
             this.bitmap = bitmap;
             this.source = source;
         }
-    }
-
-    public static int currentUserId() {
-        try {
-            int id = Process.myUid() / 100000;
-            return id >= 0 ? id : 0;
-        } catch (Throwable t) {
-            return 0;
-        }
-    }
-
-    /** Root wallpaper candidates, lockscreen first, for the given user (plus user 0 fallback). */
-    public static List<String> rootCandidates(int userId) {
-        List<String> out = new ArrayList<>();
-        addUserCandidates(out, userId);
-        if (userId != 0) addUserCandidates(out, 0);
-        return out;
-    }
-
-    private static void addUserCandidates(List<String> out, int userId) {
-        String base = "/data/system/users/" + userId + "/";
-        out.add(base + "wallpaper_lock");
-        out.add(base + "wallpaper_lock_orig");
-        out.add(base + "wallpaper");
-        out.add(base + "wallpaper_orig");
-    }
-
-    /** Picks the first candidate present in the newline-separated list of existing non-empty files. */
-    public static String selectRootPath(List<String> candidates, String existingListing) {
-        if (existingListing == null) return null;
-        List<String> existing = new ArrayList<>();
-        for (String line : existingListing.split("\r?\n")) {
-            String t = line.trim();
-            if (!t.isEmpty()) existing.add(t);
-        }
-        for (String c : candidates) {
-            if (existing.contains(c)) return c;
-        }
-        return null;
     }
 
     /** Center-crop rectangle (in source pixels) that maps the source onto dstW x dstH. */
@@ -171,7 +125,8 @@ public final class WallpaperExtractor {
             tmp.delete();
         }
         try {
-            Drawable d = wpm.getDrawable();
+            Drawable d = null;
+            try { d = wpm.getDrawable(); } catch (Throwable ignored) {}
             if (d == null) d = wpm.peekDrawable();
             if (d != null) {
                 int w = d.getIntrinsicWidth() > 0 ? d.getIntrinsicWidth() : reqW;
@@ -193,74 +148,17 @@ public final class WallpaperExtractor {
         return null;
     }
 
-    private static String runSu(String cmd, long timeoutMs) {
-        java.lang.Process p = null;
-        try {
-            p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
-            StringBuilder sb = new StringBuilder();
-            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
-                String line;
-                while ((line = br.readLine()) != null) sb.append(line).append('\n');
-            }
-            if (!p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
-                p.destroyForcibly();
-                return null;
-            }
-            return p.exitValue() == 0 ? sb.toString() : null;
-        } catch (Throwable t) {
-            if (p != null) p.destroyForcibly();
-            return null;
-        }
-    }
-
-    static Bitmap fromRoot(Context ctx, int reqW, int reqH, String[] sourceOut) {
-        List<String> candidates = rootCandidates(currentUserId());
-        StringBuilder loop = new StringBuilder("for f in");
-        for (String c : candidates) loop.append(' ').append(c);
-        loop.append("; do if [ -s \"$f\" ]; then echo \"$f\"; fi; done");
-        String listing = runSu(loop.toString(), 8000);
-        String path = selectRootPath(candidates, listing);
-        if (path == null) {
-            Log.i(TAG, "root wallpaper: no candidate found (listing=" + (listing == null ? "null" : listing.trim()) + ")");
-            return null;
-        }
-        File tmp = new File(ctx.getFilesDir(), "wallpaper_root_tmp.img");
-        java.lang.Process p = null;
-        try {
-            p = new ProcessBuilder("su", "-c", "cat " + path).start();
-            try (InputStream in = p.getInputStream(); FileOutputStream fos = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
-            }
-            if (!p.waitFor(10, TimeUnit.SECONDS)) p.destroyForcibly();
-            Bitmap b = decodeFileSampled(tmp, reqW, reqH);
-            if (b != null) sourceOut[0] = "root:" + path;
-            return b;
-        } catch (Throwable t) {
-            Log.i(TAG, "root wallpaper read failed: " + t);
-            return null;
-        } finally {
-            if (p != null) p.destroy();
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
-        }
-    }
-
     /**
      * Extracts and center-crops the lockscreen wallpaper to the screen size.
      * Returns null if nothing could be read. Does not touch wallpaper_source.png.
      */
-    public static Result extract(Context ctx, boolean allowRoot) {
+    public static Result extract(Context ctx) {
         int[] sz = screenSize(ctx);
         int sw = sz[0], sh = sz[1];
         String[] src = new String[]{"none"};
         Bitmap raw = fromApi(ctx, sw, sh, src);
-        if (raw == null && allowRoot) {
-            raw = fromRoot(ctx, sw, sh, src);
-        }
         if (raw == null) {
-            Log.i(TAG, "wallpaper extract: no source available (allowRoot=" + allowRoot + ")");
+            Log.i(TAG, "wallpaper extract: no source available");
             return null;
         }
         Bitmap cropped = centerCrop(raw, sw, sh);
@@ -270,8 +168,8 @@ public final class WallpaperExtractor {
     }
 
     /** Extracts and saves to wallpaper_source.png. Returns the screen-sized bitmap or null. */
-    public static Bitmap extractAndSave(Context ctx, boolean allowRoot) {
-        Result r = extract(ctx, allowRoot);
+    public static Bitmap extractAndSave(Context ctx) {
+        Result r = extract(ctx);
         if (r == null || r.bitmap == null) return null;
         File out = new File(ctx.getFilesDir(), SOURCE_FILE);
         File tmp = new File(ctx.getFilesDir(), SOURCE_FILE + ".tmp");
@@ -288,11 +186,6 @@ public final class WallpaperExtractor {
             Log.i(TAG, "wallpaper save failed: " + t);
         }
         return r.bitmap;
-    }
-
-    public static boolean rootModeEnabled(Context ctx) {
-        return ctx.getSharedPreferences("fp_prefs", Context.MODE_PRIVATE)
-            .getBoolean(TouchDetectorOverlayService.PREF_ROOT_MODE, false);
     }
 
     public static boolean hasCustomWallpaper(Context ctx) {

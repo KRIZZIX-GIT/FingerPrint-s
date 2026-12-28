@@ -16,7 +16,7 @@ import java.util.Locale;
  */
 public final class DeviceCompatProfile {
 
-    public static final String TAG = "GlassFP-RootTouch";
+    public static final String TAG = "GlassFP";
     public static final String PREF_ROM_OVERRIDE = "rom_override";
     public static final String PREF_SETUP_COMPLETED = "setup_completed";
     public static final String OVERRIDE_AUTO = "AUTO";
