@@ -24,5 +24,4 @@
 
 ## Авторы
 
-- Автор оригинала: [@petrovskiytechh](https://t.me/petrovskiytechh)
-- fixed by KRIZZIX & GROK
+- by KRIZZIX & GROK

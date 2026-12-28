@@ -54,7 +54,6 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_WALLPAPER = 101;
     private static final int REQ_PICK_SCREENSHOT = 102;
     private static final int REQ_PICK_GIF = 103;
-    private static final String TG_URL = "https://t.me/petrovskiytechh";
     private boolean pendingAutoWallpaperAfterStoragePerm = false;
     private TextView profileBadge;
     private TextView scannerTitleView;
@@ -276,6 +275,7 @@ public class MainActivity extends Activity {
         headerRow.addView(titleBox, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         previewControls = new PreviewControls(this, isRussianUi(), root, previewDropView, bgView);
+        previewControls.setScannerGuide(targetRing);
         TextView eyeBtn = HomeUi.squareButton(this, "👁", 19, tr("Полноэкранный предпросмотр", "Fullscreen preview"));
         eyeBtn.setOnClickListener(v -> previewControls.enter());
         headerRow.addView(eyeBtn);
@@ -720,17 +720,8 @@ public class MainActivity extends Activity {
         about.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         about.setGravity(Gravity.CENTER);
         box.addView(about);
-        TextView tg = new TextView(this);
-        tg.setText(tr("Автор и отзывы: @petrovskiytechh", "Author & feedback: @petrovskiytechh"));
-        tg.setTextColor(colPrimary);
-        tg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tg.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        tg.setGravity(Gravity.CENTER);
-        tg.setPadding(0, dp(4), 0, dp(4));
-        tg.setOnClickListener(v -> openTelegramChannel());
-        box.addView(tg);
         TextView fixed = new TextView(this);
-        fixed.setText("fixed by KRIZZIX & GROK");
+        fixed.setText("by KRIZZIX & GROK");
         fixed.setTextColor(colOnSurfaceVariant);
         fixed.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         fixed.setGravity(Gravity.CENTER);
@@ -1063,23 +1054,6 @@ public class MainActivity extends Activity {
             });
         }
         b.show();
-    }
-
-    private void showWelcomeTelegramDialog() {
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Спасибо за установку!")
-            .setMessage("Заглядывай в мой Telegram-канал @petrovskiytechh — там можно оставить отзыв, предложить новые анимации или просто поблагодарить.")
-            .setPositiveButton("Открыть @petrovskiytechh", (d, w) -> openTelegramChannel())
-            .setNegativeButton(tr("Позже", "Later"), null)
-            .show();
-    }
-
-    private void openTelegramChannel() {
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(TG_URL)));
-        } catch (Exception e) {
-            Toast.makeText(this, "Telegram: @petrovskiytechh", Toast.LENGTH_LONG).show();
-        }
     }
 
     private void showIconPickerDialog() {
@@ -1772,6 +1746,7 @@ public class MainActivity extends Activity {
                     mainHandler.post(() -> {
                         posX = newPosX;
                         posY = newPosY;
+                        prefs.edit().putInt("auto_pos_x", newPosX).putInt("auto_pos_y", newPosY).apply();
                         iconSize = calibrated;
                         effectSize = calibrated;
 
@@ -1948,13 +1923,13 @@ public class MainActivity extends Activity {
         attachAutoRepeat(xPlus, step -> { adjustPos(step, 0); refresh.run(); }, this::savePrefs);
         attachAutoRepeat(yMinus, step -> { adjustPos(0, -step); refresh.run(); }, this::savePrefs);
         attachAutoRepeat(yPlus, step -> { adjustPos(0, step); refresh.run(); }, this::savePrefs);
-        center.setOnClickListener(v -> {
-            posX = centerXForScreen(WallpaperExtractor.screenSize(this)[0]);
-            previewDropView.setGeometry(posX, posY, iconSize, effectSize);
-            targetRing.invalidate();
-            refresh.run();
-            savePrefs();
-        });
+        center.setContentDescription(tr("Отцентровать", "Re-center"));
+        center.setOnClickListener(v -> recenterToDefault());
+
+        sheet.add(recenterButton(tr("⌖  Автопозиция / Отцентровать", "⌖  Auto position / Re-center"),
+            this::recenterToDefault), 10);
+        sheet.add(recenterButton(tr("🖼  Автопозиция по скриншоту", "🖼  Auto position from screenshot"),
+            this::pickScreenshotForCalibration), 8);
 
         LinearLayout footer = HomeUi.hrow(this);
         TextView test = HomeUi.pillButton(this, tr("▶ Тест", "▶ Test"), false);
@@ -1977,6 +1952,39 @@ public class MainActivity extends Activity {
         });
         refresh.run();
         sheet.show(0.0f);
+    }
+
+    private TextView recenterButton(String label, Runnable action) {
+        TextView b = HomeUi.pillButton(this, label, false);
+        b.setGravity(Gravity.CENTER);
+        b.setOnClickListener(v -> action.run());
+        b.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(46)));
+        return b;
+    }
+
+    private void pickScreenshotForCalibration() {
+        Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+        pick.setType("image/*");
+        startActivityForResult(Intent.createChooser(pick, tr("Выбери скриншот локскрина", "Pick a lockscreen screenshot")), REQ_PICK_SCREENSHOT);
+    }
+
+    /**
+     * Snaps the icon back to the scanner center: the last position detected from a lockscreen
+     * screenshot, or the default profile position (screen center X, ~73% of the height).
+     */
+    private void recenterToDefault() {
+        int[] sz = WallpaperExtractor.screenSize(this);
+        boolean detected = prefs.contains("auto_pos_x") && prefs.contains("auto_pos_y");
+        posX = clampCoord(detected ? prefs.getInt("auto_pos_x", sz[0] / 2) : centerXForScreen(sz[0]), 0, sz[0]);
+        posY = clampCoord(detected ? prefs.getInt("auto_pos_y", Math.round(sz[1] * 0.73f))
+            : Math.round(sz[1] * 0.73f), 0, sz[1]);
+        previewDropView.setGeometry(posX, posY, iconSize, effectSize);
+        targetRing.invalidate();
+        if (positionRefresh != null) positionRefresh.run();
+        updatePrecisionReadouts();
+        savePrefs();
+        Toast.makeText(this, tr("Отцентровано", "Re-centered") + ": X=" + posX + ", Y=" + posY
+            + (detected ? tr(" (по скриншоту)", " (from screenshot)") : ""), Toast.LENGTH_SHORT).show();
     }
 
     private void adjustEffectSize(int delta) {
@@ -2055,11 +2063,10 @@ public class MainActivity extends Activity {
         scannerRow.addView(opt, new LinearLayout.LayoutParams(0, dp(46), 1f));
         sheet.add(scannerRow);
 
-        sheet.add(sheetAction(tr("⌖  Автопозиция по скриншоту", "⌖  Auto position from screenshot"), () -> {
-            Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
-            pick.setType("image/*");
-            startActivityForResult(Intent.createChooser(pick, tr("Выбери скриншот локскрина", "Pick a lockscreen screenshot")), REQ_PICK_SCREENSHOT);
-        }, sheet, true), 10);
+        sheet.add(sheetAction(tr("⌖  Автопозиция / Отцентровать", "⌖  Auto position / Re-center"),
+            this::recenterToDefault, sheet, false), 10);
+        sheet.add(sheetAction(tr("🖼  Автопозиция по скриншоту", "🖼  Auto position from screenshot"),
+            this::pickScreenshotForCalibration, sheet, true), 8);
         sheet.add(sheetAction(tr("🖼  Обои", "🖼  Wallpaper"), this::showWallpaperChooserDialog, sheet, true), 8);
         sheet.add(sheetAction(tr("✨  Настроить частицы «Эмодзи»", "✨  Configure emoji particles"), this::showEmojiBurstDialog, sheet, true), 8);
         sheet.add(sheetAction(tr("📖  Инструкция", "📖  Guide"), this::showInstructionDialog, sheet, true), 8);

@@ -62,5 +62,4 @@ Without root, Android may hide touches made directly on the fingerprint sensor, 
 
 ## Credits / Авторы
 
-- Original author / Автор оригинала: [@petrovskiytechh](https://t.me/petrovskiytechh)
-- fixed by KRIZZIX & GROK
+- by KRIZZIX & GROK
