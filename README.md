@@ -1,5 +1,13 @@
 # FingerPrint-s (Non-Root Universal Edition)
 
+## What's new in v2.2
+
+- **46 local animations**: fullscreen effects, ROM-inspired styles, and custom animations, all with live previews and no network access.
+- **Speed & Tail**: global playback speed, plus an optional smooth fade-out or accelerated ending after a configurable delay.
+- **Eye fullscreen preview**: hide all controls to test the selected animation over the wallpaper.
+- **Fingerprint icons**: a catalog of 14 built-in vector icons, custom images/GIFs with circular cropping, and custom emoji or symbols. The icon appears only on the interactive lock screen and uses a fixed scanner touch area independent of icon size.
+
+
 [Русский](#русский) | [English](#english)
 
 ## Русский

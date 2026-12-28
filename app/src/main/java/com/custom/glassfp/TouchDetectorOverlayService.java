@@ -312,7 +312,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                         compatProfile = DeviceCompatProfile.resolve(TouchDetectorOverlayService.this);
                         compatProfile.log();
                     });
-                } else if ("icon_type".equals(key) || "custom_symbol".equals(key)
+                } else if ("icon_type".equals(key) || "icon_preset_id".equals(key) || "custom_symbol".equals(key)
                     || "pos_x".equals(key) || "pos_y".equals(key) || "icon_size".equals(key)
                     || "icon_crop_scale".equals(key) || "icon_crop_dx".equals(key)
                     || "icon_crop_dy".equals(key) || "icon_updated_ms".equals(key)) {
@@ -432,7 +432,11 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     }
 
     private void syncIconOverlay() {
-        if (!isLocked() || !isScreenOn() || blockedByNonFp || animActive) {
+        Display display = displayManager != null ? displayManager.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        int displayState = display != null ? display.getState() : Display.STATE_ON;
+        boolean displayOff = displayState == Display.STATE_OFF || displayState == Display.STATE_DOZE
+            || displayState == Display.STATE_DOZE_SUSPEND;
+        if (!isLocked() || !isScreenOn() || displayOff || blockedByNonFp || animActive) {
             unmountIconOverlay();
             return;
         }
@@ -826,12 +830,6 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         SharedPreferences prefs = PrefsHelper.getPrefs(this);
         int scannerType = prefs.getInt("scanner_type", profile().defaultScannerType());
-        int speedPct = Math.max(50, Math.min(200, prefs.getInt("anim_speed_pct", 100)));
-        float baseSpeed = speedPct / 100f;
-        float speed = (scannerType == SCANNER_OPTICAL)
-            ? Math.max(0.5f, baseSpeed * 0.92f)
-            : Math.min(2.5f, baseSpeed * 1.15f);
-
         int cx = prefs.getInt("pos_x", 540);
         int cy = prefs.getInt("pos_y", 1750);
         int legacySize = prefs.getInt("size", 260);
@@ -861,7 +859,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         dropView.setAnimMode(mode);
         dropView.setEmojiTrail(trail);
         dropView.setEmojiBurstSet(emojiSet);
-        dropView.setAnimSpeedMultiplier(speed);
+        PrefsHelper.applyTiming(this, dropView);
         dropView.setGeometry(localCx, localCy, iconSize, effectSize);
 
         dropView.setIconCrop(
@@ -870,6 +868,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             prefs.getFloat("icon_crop_dy", 0f)
         );
         File gifFile = PrefsHelper.isUserUnlocked(this) ? new File(getFilesDir(), "custom_fp_icon.gif") : null;
+        dropView.setIconPreset(prefs.getInt("icon_preset_id", 0));
         dropView.setCustomIcon(iconType, symbol, gifFile);
         dropView.refreshThemeColors();
 

@@ -164,8 +164,7 @@ public class MainActivity extends Activity {
         previewDropView.setEmojiTrail(emojiTrail);
         previewDropView.setEmojiBurstSet(emojiBurstSet);
         previewDropView.setGeometry(posX, posY, iconSize, effectSize);
-        int initialSpeed = prefs.getInt("anim_speed_pct", 100);
-        previewDropView.setAnimSpeedMultiplier(initialSpeed / 100f);
+        PrefsHelper.applyTiming(this, previewDropView);
 
         previewDropView.setIconCrop(
             prefs.getFloat("icon_crop_scale", 1f),
@@ -197,6 +196,11 @@ public class MainActivity extends Activity {
         previewDropView.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    if (previewControls != null && previewControls.isEyeMode()) {
+                        PrefsHelper.applyTiming(MainActivity.this, previewDropView);
+                        previewDropView.triggerDrop(null);
+                        return true;
+                    }
                     float dx = event.getX() - posX;
                     float dy = event.getY() - posY;
                     float hitR = Math.max(iconSize, effectSize) * 0.55f;
@@ -287,7 +291,8 @@ public class MainActivity extends Activity {
 
         headerRow.addView(titleBox);
         Button langBtn = new Button(this);
-        langBtn.setText("Language");
+        langBtn.setText(isRussianUi() ? "RU" : "EN");
+        langBtn.setContentDescription(tr("Язык", "Language"));
         langBtn.setAllCaps(false);
         langBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         langBtn.setTextColor(colOnSecondaryContainer);
@@ -305,6 +310,8 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams.WRAP_CONTENT
         );
         langLp.rightMargin = dp(8);
+        previewControls = new PreviewControls(this, isRussianUi(), root, previewDropView, bgView);
+        headerRow.addView(previewControls.createEyeButton());
         headerRow.addView(langBtn, langLp);
         headerRow.addView(statusBadge);
 
@@ -577,7 +584,7 @@ public class MainActivity extends Activity {
         actionRow2.setOrientation(LinearLayout.HORIZONTAL);
         actionRow2.setPadding(0, dp(3), 0, dp(3));
 
-        Button iconBtn = createPillButton(tr("Значок", "Icon"), colSecondaryContainer, colOnSecondaryContainer, false);
+        Button iconBtn = createPillButton(tr("Значок отпечатка", "Fingerprint Icon"), colSecondaryContainer, colOnSecondaryContainer, false);
         iconBtn.setOnClickListener(v -> showIconPickerDialog());
 
         Button emojiBtn = createPillButton(tr("Эмодзи", "Emoji"), colSecondaryContainer, colOnSecondaryContainer, false);
@@ -649,7 +656,7 @@ public class MainActivity extends Activity {
         speedText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
 
         scannerHeaderRow.addView(scannerTitle);
-        scannerHeaderRow.addView(speedText);
+
         bottomPanel.addView(scannerHeaderRow);
 
         LinearLayout scannerBtnRow = new LinearLayout(this);
@@ -674,7 +681,8 @@ public class MainActivity extends Activity {
             btnUlt.setTextColor(colOnPrimary);
             btnOpt.setBackground(createRoundedBg(colSecondaryContainer, dp(20), 0, 0));
             btnOpt.setTextColor(colOnSecondaryContainer);
-            Toast.makeText(this, "Режим сканера: Ультразвук", Toast.LENGTH_SHORT).show();
+            PrefsHelper.mirrorCriticalToDeviceProtected(this);
+            Toast.makeText(this, tr("Режим сканера: Ультразвук", "Scanner mode: Ultrasonic"), Toast.LENGTH_SHORT).show();
         });
 
         btnOpt.setOnClickListener(v -> {
@@ -686,7 +694,8 @@ public class MainActivity extends Activity {
             btnOpt.setTextColor(colOnPrimary);
             btnUlt.setBackground(createRoundedBg(colSecondaryContainer, dp(20), 0, 0));
             btnUlt.setTextColor(colOnSecondaryContainer);
-            Toast.makeText(this, "Режим сканера: Оптика", Toast.LENGTH_SHORT).show();
+            PrefsHelper.mirrorCriticalToDeviceProtected(this);
+            Toast.makeText(this, tr("Режим сканера: Оптика", "Scanner mode: Optical"), Toast.LENGTH_SHORT).show();
         });
 
         LinearLayout.LayoutParams sBtnLp1 = new LinearLayout.LayoutParams(0, dp(36), 1f);
@@ -699,29 +708,8 @@ public class MainActivity extends Activity {
         scannerBtnRow.addView(btnOpt, sBtnLp2);
         bottomPanel.addView(scannerBtnRow);
 
-        SeekBar speedSlider = new SeekBar(this);
-        speedSlider.setMax(150);
-        speedSlider.setProgress(Math.max(0, Math.min(150, curSpeed - 50)));
-        speedSlider.setProgressTintList(ColorStateList.valueOf(colPrimary));
-        speedSlider.setThumbTintList(ColorStateList.valueOf(colPrimary));
-        speedSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                int pct = ((50 + p) / 5) * 5;
-                fpSp.edit().putInt("anim_speed_pct", pct).apply();
-                speedText.setText(tr(tr("Скорость: ", "Speed: "), "Speed: ") + String.format(java.util.Locale.US, "%.1fx", pct / 100f));
-                previewDropView.setAnimSpeedMultiplier(pct / 100f);
-            }
-            @Override public void onStartTrackingTouch(SeekBar s) {}
-            @Override public void onStopTrackingTouch(SeekBar s) {
-                int saved = fpSp.getInt("anim_speed_pct", 100);
-                previewDropView.setAnimSpeedMultiplier(saved / 100f);
-                previewDropView.triggerDrop(null);
-                Toast.makeText(MainActivity.this, tr("Скорость: ", "Speed: ") + String.format(java.util.Locale.US, "%.1fx", saved / 100f), Toast.LENGTH_SHORT).show();
-            }
-        });
-        bottomPanel.addView(speedSlider, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ));
+        bottomPanel.addView(PreviewControls.createTimingSection(this, isRussianUi(), previewDropView),
+            new LinearLayout.LayoutParams(-1, -2));
 
         FrameLayout.LayoutParams bpLp = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -733,6 +721,7 @@ public class MainActivity extends Activity {
         bpLp.rightMargin = dp(16);
         root.addView(bottomPanel, bpLp);
 
+        PreviewControls.polishPanels(this, root, topCard, bottomPanel);
         setContentView(root);
         updateServiceStatus();
         updateProfileBadge();
@@ -1361,38 +1350,32 @@ public class MainActivity extends Activity {
     private void showIconPickerDialog() {
         File existingIcon = new File(getFilesDir(), "custom_fp_icon.gif");
         boolean hasSavedImg = existingIcon.exists() && existingIcon.length() > 0L;
-        List<String> optList = new ArrayList<>();
-        optList.add(tr("Стоковый отпечаток (чистый экран)", "Stock fingerprint (clean screen)"));
-        optList.add(tr("Свой символ / Эмодзи", "Custom symbol / Emoji"));
-        optList.add(tr("Своя GIF / Картинка из галереи", "Custom GIF / Image from gallery"));
-        if (hasSavedImg) {
-            optList.add(tr("Обрезать / масштабировать текущую картинку", "Crop / zoom current image"));
-        }
-        String[] options = optList.toArray(new String[0]);
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(tr("Значок сканера в оверлее", "Scanner icon in overlay"))
-            .setItems(options, (dialog, which) -> {
-                if (which == 0) {
-                    iconType = LiquidDropView.ICON_NONE;
-                    previewDropView.setCustomIcon(iconType, customSymbol, null);
-                    savePrefs();
-                    Toast.makeText(this, tr("Установлен стоковый режим", "Stock mode enabled"), Toast.LENGTH_SHORT).show();
-                } else if (which == 1) {
-                    showSymbolInputDialog();
-                } else if (which == 2) {
-                    Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
-                    pick.addCategory(Intent.CATEGORY_OPENABLE);
-                    pick.setType("image/*");
-                    pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    startActivityForResult(
-                        Intent.createChooser(pick, tr("Выбери GIF или картинку", "Pick a GIF or image")),
-                        REQ_PICK_GIF
-                    );
-                } else if (which == 3 && hasSavedImg) {
-                    openIconCropper(existingIcon);
-                }
-            })
-            .show();
+        IconCatalogDialog.showMenu(this, isRussianUi(), hasSavedImg, new IconCatalogDialog.Actions() {
+            @Override public void onPreset(int id) {
+                iconType = LiquidDropView.ICON_PRESET;
+                previewDropView.setCustomIcon(iconType, customSymbol, null);
+                previewDropView.setIconPreset(id);
+                savePrefs();
+            }
+            @Override public void onImage() {
+                Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("image/*");
+                pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(
+                    Intent.createChooser(pick, tr("Выбери GIF или картинку", "Pick a GIF or image")),
+                    REQ_PICK_GIF
+                );
+            }
+            @Override public void onCrop() { openIconCropper(existingIcon); }
+            @Override public void onSymbol() { showSymbolInputDialog(); }
+            @Override public void onNone() {
+                iconType = LiquidDropView.ICON_NONE;
+                previewDropView.setCustomIcon(iconType, customSymbol, null);
+                savePrefs();
+                Toast.makeText(MainActivity.this, tr("Установлен стоковый режим", "Stock mode enabled"), Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     private void openIconCropper(File iconFile) {
@@ -1698,6 +1681,15 @@ public class MainActivity extends Activity {
             savePrefs();
         });
         return tv;
+    }
+
+    private PreviewControls previewControls;
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (previewControls != null && previewControls.exit()) return;
+        super.onBackPressed();
     }
 
     private TextView catalogButton;

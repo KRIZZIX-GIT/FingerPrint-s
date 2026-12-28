@@ -46,6 +46,7 @@ public class LiquidDropView extends View {
     public static final int ICON_NONE = 0;
     public static final int ICON_SYMBOL = 1;
     public static final int ICON_GIF = 2;
+    public static final int ICON_PRESET = 3;
 
     public static final String DEFAULT_EMOJI_SET = "👻 ✨ ✦ 💫 🫧";
 
@@ -462,6 +463,44 @@ public class LiquidDropView extends View {
     private ValueAnimator popAnimator;
 
     
+    private int tailMode = AnimationTiming.TAIL_NORMAL;
+    private int tailDelayMs = AnimationTiming.DEFAULT_DELAY_MS;
+    private final AnimationTiming.Frame timingFrame = new AnimationTiming.Frame();
+    private int iconPresetId = 0;
+    private IconPresetCatalog.Renderer iconPresetRenderer;
+    private boolean suppressAnimationIcon = false;
+
+    public void setTail(int mode, int delayMs) {
+        tailMode = AnimationTiming.normalizeMode(mode);
+        tailDelayMs = AnimationTiming.normalizeDelay(delayMs);
+        invalidate();
+    }
+
+    public void setIconPreset(int id) {
+        iconPresetId = IconPresetCatalog.findById(id).id;
+        if (iconPresetRenderer == null) iconPresetRenderer = new IconPresetCatalog.Renderer();
+        invalidate();
+    }
+
+    /** Keeps the animation overlay completely clear of the optical sensor. */
+    public void setSuppressAnimationIcon(boolean suppress) {
+        suppressAnimationIcon = suppress;
+        invalidate();
+    }
+
+    public void loadIconFromPrefs(android.content.SharedPreferences sp) {
+        int type = sp.getInt("icon_type", ICON_NONE);
+        setIconPreset(sp.getInt("icon_preset_id", 0));
+        setIconCrop(sp.getFloat("icon_crop_scale", 1f), sp.getFloat("icon_crop_dx", 0f), sp.getFloat("icon_crop_dy", 0f));
+        File f = PrefsHelper.isUserUnlocked(getContext())
+            ? new File(getContext().getFilesDir(), "custom_fp_icon.gif") : null;
+        if (type == ICON_GIF) {
+            File de = new File(getContext().createDeviceProtectedStorageContext().getFilesDir(), "custom_fp_icon.gif");
+            if ((f == null || !f.exists()) && de.exists()) f = de;
+        }
+        setCustomIcon(type, sp.getString("custom_symbol", "👻"), f);
+    }
+
     private float animSpeedMultiplier = 1.0f;
     public void setAnimSpeedMultiplier(float mult) { this.animSpeedMultiplier = Math.max(0.5f, Math.min(2.5f, mult)); }
     public float getAnimSpeedMultiplier() { return animSpeedMultiplier; }
@@ -711,6 +750,10 @@ private boolean animActive = false;
 
     public boolean setCustomIcon(int type, String symbol, File gifOrImageFile) {
         this.iconType = type;
+        if (type == ICON_PRESET) {
+            iconPresetId = IconPresetCatalog.findById(PrefsHelper.getPrefs(getContext()).getInt("icon_preset_id", 0)).id;
+            if (iconPresetRenderer == null) iconPresetRenderer = new IconPresetCatalog.Renderer();
+        }
         if (symbol != null && !symbol.isEmpty()) {
             this.customSymbol = symbol;
         }
@@ -866,9 +909,12 @@ private boolean animActive = false;
 
         float baseDurationNs = AnimationCatalog.isNewEffect(animMode) ? 1_350_000_000f
             : (animMode == MODE_FULLSCREEN) ? 1_150_000_000f : 1_050_000_000f;
-        float durationNs = baseDurationNs / Math.max(0.2f, animSpeedMultiplier);
-        float progress = (System.nanoTime() - animStartNs) / durationNs;
-        if (progress >= 1f) {
+        float elapsedMs = (System.nanoTime() - animStartNs) / 1_000_000f;
+        AnimationTiming.computeFrame(elapsedMs, baseDurationNs / 1_000_000f, animSpeedMultiplier,
+            tailMode, tailDelayMs, timingFrame);
+        float progress = timingFrame.progress;
+        float frameAlpha = timingFrame.alpha;
+        if (timingFrame.finished) {
             animActive = false;
             hideIdleIconDuringTouch = false;
             touchPopScale = 1f;
@@ -894,6 +940,10 @@ private boolean animActive = false;
         shader.setFloatUniform("uProgress", progress);
         shader.setFloatUniform("uMode", (float) animMode);
 
+        int fadeLayer = -1;
+        if (frameAlpha < 0.999f) {
+            fadeLayer = canvas.saveLayerAlpha(0f, 0f, (float) w, (float) h, Math.round(frameAlpha * 255f));
+        }
         if (AnimationCatalog.isNewEffect(animMode)) {
             drawExtra(canvas, w, h, progress);
         } else {
@@ -907,13 +957,21 @@ private boolean animActive = false;
             drawEmojiBurstParticles(canvas, progress);
         }
 
+        if (fadeLayer >= 0) canvas.restoreToCount(fadeLayer);
         postInvalidateOnAnimation();
     }
 
     private void drawCustomIcon(Canvas canvas) {
         if (iconType == ICON_NONE || hideIdleIconDuringTouch || idleRevealAlpha <= 0.01f) return;
+        if (suppressAnimationIcon && animActive) return;
         float iconR = iconDiameter * 0.45f * touchPopScale;
         int alphaByte = Math.min(255, Math.max(0, Math.round(idleRevealAlpha * 255f)));
+
+        if (iconType == ICON_PRESET) {
+            if (iconPresetRenderer == null) iconPresetRenderer = new IconPresetCatalog.Renderer();
+            iconPresetRenderer.draw(canvas, iconPresetId, centerX, centerY, iconR, idleRevealAlpha);
+            return;
+        }
 
         Paint activeBg = (iconType == ICON_GIF) ? gifBgPaint : symbolBgPaint;
         int prevBgAlpha = activeBg.getAlpha();
