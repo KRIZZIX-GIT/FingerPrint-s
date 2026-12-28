@@ -848,7 +848,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         int screenH = screen[1];
 
         int maxDia = Math.max(iconSize, effectSize);
-        boolean fullscreen = (mode == LiquidDropView.MODE_FULLSCREEN);
+        boolean fullscreen = AnimationCatalog.isFullscreen(mode);
         int boxW = fullscreen ? screenW : Math.round(maxDia * 3.7f);
         int boxH = fullscreen ? screenH : Math.round(maxDia * 3.7f);
         int left = fullscreen ? 0 : (cx - boxW / 2);

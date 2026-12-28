@@ -336,6 +336,14 @@ public class MainActivity extends Activity {
         hrLp.bottomMargin = dp(10);
         topCard.addView(headerRow, hrLp);
 
+        catalogButton = AnimationCatalogDialog.createCatalogButton(this, isRussianUi());
+        AnimationCatalogDialog.updateCatalogButton(catalogButton, isRussianUi(), animMode);
+        catalogButton.setOnClickListener(v -> openAnimationCatalog());
+        LinearLayout.LayoutParams catalogLp = new LinearLayout.LayoutParams(-1, -2);
+        catalogLp.topMargin = dp(10);
+        catalogLp.bottomMargin = dp(10);
+        topCard.addView(catalogButton, catalogLp);
+
         HorizontalScrollView scrollChips = new HorizontalScrollView(this);
         scrollChips.setHorizontalScrollBarEnabled(false);
         scrollChips.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -1692,7 +1700,27 @@ public class MainActivity extends Activity {
         return tv;
     }
 
+    private TextView catalogButton;
+    private AnimationCatalogDialog animationCatalogDialog;
+
+    private void openAnimationCatalog() {
+        if (animationCatalogDialog != null) animationCatalogDialog.dismiss();
+        Bitmap wallpaper = null;
+        if (bgView.getDrawable() instanceof android.graphics.drawable.BitmapDrawable) {
+            wallpaper = ((android.graphics.drawable.BitmapDrawable) bgView.getDrawable()).getBitmap();
+        }
+        animationCatalogDialog = new AnimationCatalogDialog(this, isRussianUi(), animMode, wallpaper, mode -> {
+            animMode = mode;
+            previewDropView.setAnimMode(mode);
+            updateChipStyles();
+            savePrefs();
+            previewDropView.triggerDrop(null);
+        });
+        animationCatalogDialog.show();
+    }
+
     private void updateChipStyles() {
+        AnimationCatalogDialog.updateCatalogButton(catalogButton, isRussianUi(), animMode);
         for (int i = 0; i < modeChips.size(); i++) {
             TextView chip = modeChips.get(i);
             boolean selected = (i == animMode);
@@ -2044,6 +2072,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (animationCatalogDialog != null) animationCatalogDialog.dismiss();
         try { bgExecutor.shutdownNow(); } catch (Exception ignored) {}
     }
 
