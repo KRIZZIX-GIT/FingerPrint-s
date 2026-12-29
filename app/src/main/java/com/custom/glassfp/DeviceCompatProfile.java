@@ -176,6 +176,14 @@ public final class DeviceCompatProfile {
             || rom == RomFamily.NOTHING_OS;
     }
 
+    /**
+     * HyperOS / MIUI: the 1x1 outside-touch watcher cannot see touches on the FOD window and
+     * ACTION_OUTSIDE coordinates are zeroed for SystemUI touches, so special handling applies.
+     */
+    public boolean hyperOsFodHandling() {
+        return rom == RomFamily.HYPEROS_MIUI;
+    }
+
     /** Smart default scanner type when the user has not explicitly chosen one yet. */
     public int defaultScannerType() {
         switch (rom) {

@@ -133,7 +133,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private final TriggerGate triggerGate = new TriggerGate();
 
     private void logGate(String source, boolean start) {
-        Log.i(TriggerGate.TAG, "nonroot " + source + " decision=" + (start ? "START" : "CONTINUE")
+        Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " " + source + " decision=" + (start ? "START" : "CONTINUE")
             + " | " + triggerGate.lastDecision() + " running=" + (dropView != null && dropView.isRunning()));
     }
 
@@ -380,6 +380,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     }
 
                     resetState(lockedNow);
+                    fodTracker.onScreenOn();
                     if (prevLocked) {
                         preShowIconOnWake();
                         mountTouchWatcher();
@@ -401,6 +402,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 }
                 case Intent.ACTION_SCREEN_OFF:
                     triggerGate.reset();
+                    unlockSrc.onLockSessionStart();
+                    fodTracker.onScreenOn();
                     resetState(true);
                     uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
                     unmountTouchWatcher();
@@ -552,13 +555,157 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         return x <= 1f && y <= 1f;
     }
 
+    /**
+     * Pure decision for an outside / watcher touch.
+     * Obfuscated (0,0) coordinates carry no position. On most ROMs they are still accepted as a
+     * scanner touch (legacy behaviour). On HyperOS / MIUI they are ignored: there they are produced
+     * by every touch on the SystemUI lockscreen, while touches on the scanner itself are swallowed
+     * by the MIUI FOD window, so accepting them made "touch anywhere" start the animation.
+     */
+    static boolean outsideTouchCountsAsScanner(float x, float y, boolean nearScanner, boolean hyperOs) {
+        if (isObfuscatedOutsideCoord(x, y)) return !hyperOs;
+        return nearScanner;
+    }
+
     private boolean isNearScanner(MotionEvent ev) {
         float x = (ev.getRawX() != 0f) ? ev.getRawX() : ev.getX();
         float y = (ev.getRawY() != 0f) ? ev.getRawY() : ev.getY();
-        if (isObfuscatedOutsideCoord(x, y)) {
-            return true;
+        boolean obf = isObfuscatedOutsideCoord(x, y);
+        boolean near = !obf && isPointNearScanner(x, y);
+        boolean hyper = profile().hyperOsFodHandling();
+        boolean counts = outsideTouchCountsAsScanner(x, y, near, hyper);
+        Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " watcher-touch at (" + x + "," + y + ")"
+            + " obfuscated=" + obf + " nearScanner=" + near + " -> " + (counts ? "ACCEPT" : "IGNORE")
+            + (obf && hyper ? " (unknown coords ignored on HyperOS)" : ""));
+        return counts;
+    }
+
+    // ---------------------------------------------------------------- HyperOS FOD window detection
+
+    private final FodTouchTracker fodTracker = new FodTouchTracker();
+    private long lastFodScanMs = 0L;
+    private long lastFodLogMs = 0L;
+    private String lastFodWindowsLog = "";
+
+    private static String windowKey(android.view.accessibility.AccessibilityWindowInfo w, String title) {
+        Rect b = new Rect();
+        try { w.getBoundsInScreen(b); } catch (Throwable ignored) {}
+        return (title == null ? "" : title) + "@" + b.width() + "x" + b.height();
+    }
+
+    /** Cheap scan of the interactive windows for MIUI/HyperOS FOD windows. */
+    private void scanFodWindows(String why) {
+        java.util.Set<String> icons = new java.util.HashSet<>();
+        java.util.Set<String> anims = new java.util.HashSet<>();
+        StringBuilder dbg = new StringBuilder();
+        try {
+            java.util.List<android.view.accessibility.AccessibilityWindowInfo> wins = getWindows();
+            if (wins == null) return;
+            int[] budget = new int[]{60};
+            for (android.view.accessibility.AccessibilityWindowInfo w : wins) {
+                if (w == null) continue;
+                String title = null;
+                try {
+                    CharSequence t = w.getTitle();
+                    title = t == null ? null : t.toString();
+                } catch (Throwable ignored) {}
+                String pkg = "";
+                String rootCls = null;
+                String rootId = null;
+                android.view.accessibility.AccessibilityNodeInfo root = null;
+                try { root = w.getRoot(); } catch (Throwable ignored) {}
+                if (root != null) {
+                    pkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
+                    rootCls = root.getClassName() == null ? null : root.getClassName().toString();
+                    rootId = root.getViewIdResourceName();
+                }
+                FodWindowMatcher.Kind kind = FodWindowMatcher.Kind.NONE;
+                if (FodWindowMatcher.isFodHostPackage(pkg)) {
+                    kind = FodWindowMatcher.classify(title, rootId, rootCls, null);
+                    if (kind == FodWindowMatcher.Kind.NONE && root != null) {
+                        kind = scanFodChildren(root, 0, budget);
+                    }
+                }
+                if (dbg.length() < 600) {
+                    dbg.append('[').append(title).append('|').append(pkg).append('|').append(rootCls)
+                        .append('|').append(kind).append(']');
+                }
+                if (kind != FodWindowMatcher.Kind.NONE) {
+                    String key = windowKey(w, title != null ? title : (rootId != null ? rootId : rootCls));
+                    if (kind == FodWindowMatcher.Kind.ANIM) anims.add(key); else icons.add(key);
+                }
+                if (root != null) {
+                    try { root.recycle(); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TriggerGate.TAG, "nonroot fod-scan failed: " + t);
+            return;
         }
-        return isPointNearScanner(x, y);
+        long now = SystemClock.uptimeMillis();
+        String snapshot = dbg.toString();
+        if (!snapshot.equals(lastFodWindowsLog) || now - lastFodLogMs > 5_000L) {
+            lastFodWindowsLog = snapshot;
+            lastFodLogMs = now;
+            Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " fod-scan(" + why + ") windows=" + snapshot);
+        }
+        boolean fingerAlreadyDown = iconCtl.isFingerDown();
+        FodTouchTracker.Signal sig = fodTracker.onSnapshot(icons, anims, now, fingerAlreadyDown);
+        if (sig != FodTouchTracker.Signal.NONE) {
+            onFodFingerSignal(sig);
+        }
+    }
+
+    private FodWindowMatcher.Kind scanFodChildren(android.view.accessibility.AccessibilityNodeInfo node,
+                                                  int depth, int[] budget) {
+        if (node == null || depth > 4 || budget[0]-- <= 0) return FodWindowMatcher.Kind.NONE;
+        FodWindowMatcher.Kind best = FodWindowMatcher.Kind.NONE;
+        try {
+            int n = node.getChildCount();
+            for (int i = 0; i < n; i++) {
+                android.view.accessibility.AccessibilityNodeInfo ch = node.getChild(i);
+                if (ch == null) continue;
+                FodWindowMatcher.Kind k = FodWindowMatcher.classify(null, ch.getViewIdResourceName(),
+                    ch.getClassName() == null ? null : ch.getClassName().toString(),
+                    ch.getContentDescription() == null ? null : ch.getContentDescription().toString());
+                if (k == FodWindowMatcher.Kind.NONE) k = scanFodChildren(ch, depth + 1, budget);
+                try { ch.recycle(); } catch (Throwable ignored) {}
+                if (k == FodWindowMatcher.Kind.ANIM) return k;
+                if (k == FodWindowMatcher.Kind.ICON) best = k;
+            }
+        } catch (Throwable ignored) {}
+        return best;
+    }
+
+    private void maybeScanFodWindows(AccessibilityEvent event) {
+        if (!profile().hyperOsFodHandling()) return;
+        int type = event.getEventType();
+        if (type != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+            && type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            && type != AccessibilityEvent.TYPE_VIEW_HOVER_ENTER) return;
+        String pkg = event.getPackageName() == null ? "" : event.getPackageName().toString();
+        if (!FodWindowMatcher.isFodHostPackage(pkg)) return;
+        if (!isLocked() || !isScreenOn() || bouncerShown || blockedByNonFp) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastFodScanMs < 70L) return;
+        lastFodScanMs = now;
+        scanFodWindows(AccessibilityEvent.eventTypeToString(type) + "/" + pkg);
+    }
+
+    /** A MIUI/HyperOS FOD window appeared: the finger is on the scanner. */
+    private void onFodFingerSignal(FodTouchTracker.Signal sig) {
+        long now = SystemClock.uptimeMillis();
+        Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " fod-signal " + sig + " : " + fodTracker.lastReason()
+            + " locked=" + isLocked() + " bouncer=" + bouncerShown);
+        if (!isLocked() || !isScreenOn() || bouncerShown) return;
+        blockedByNonFp = false;
+        scannerTouched = true;
+        lastTouchMs = now;
+        unlockSrc.onScannerTouch(now);
+        // Hide the custom icon so it does not cover the optical sensor illumination.
+        onScannerFingerDown();
+        onLockscreenTouch("fod-window");
     }
 
     private int[] getScreenSize() {
@@ -748,7 +895,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private void onLockscreenTouch(String source) {
         long now = SystemClock.uptimeMillis();
         if (bouncerShown) {
-            Log.i(TriggerGate.TAG, "nonroot " + source + " ignored: bouncer shown");
+            Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " " + source + " ignored: bouncer shown");
             return;
         }
         if (isLocked() && isScreenOn()) onScannerFingerDown();
@@ -789,8 +936,22 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         long now = SystemClock.uptimeMillis();
         boolean fingerprintUnlock = unlockSrc.isFingerprintUnlockNonRoot(now);
-        Log.i(LOG_TAG, "onUnlocked: fingerprintUnlock=" + fingerprintUnlock + " bouncerShown=" + bouncerShown);
+        boolean biometricFallback = false;
+        if (!fingerprintUnlock && !bouncerShown && profile().hyperOsFodHandling()
+            && PrefsHelper.getPrefs(this).getBoolean(PREF_UNLOCK_FALLBACK, true)) {
+            boolean secure = false;
+            try { secure = km != null && km.isDeviceSecure(); } catch (Throwable ignored) {}
+            biometricFallback = unlockSrc.isBiometricUnlockFallbackNonRoot(secure, bouncerShown);
+            Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " biometric-unlock-fallback deviceSecure=" + secure
+                + " -> " + (biometricFallback ? "ACCEPT" : "REJECT") + " " + unlockSrc.fallbackDebug());
+        }
+        Log.i(LOG_TAG, "onUnlocked: fingerprintUnlock=" + fingerprintUnlock + " biometricFallback=" + biometricFallback
+            + " bouncerShown=" + bouncerShown);
+        Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " unlock fingerprintUnlock=" + fingerprintUnlock
+            + " biometricFallback=" + biometricFallback + " bouncerShown=" + bouncerShown
+            + " running=" + (isAttached && dropView != null && dropView.isRunning()));
         unlockSrc.reset();
+        fingerprintUnlock = fingerprintUnlock || biometricFallback;
         if (!fingerprintUnlock || bouncerShown) {
             // Unlocked with PIN / password / pattern (possibly after a failed fingerprint):
             // never play or continue the fingerprint animation.
@@ -971,6 +1132,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         boolean lockedNow = isLocked();
         updateBouncerState(event);
+        maybeScanFodWindows(event);
         if (lockedNow) {
             if (!prevLocked) {
                 unlockHandled = false;
