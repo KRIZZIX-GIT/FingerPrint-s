@@ -16,8 +16,13 @@ public final class PrefsHelper {
 
     public static final String PREFS_NAME = "fp_prefs";
     public static final String DE_PREFS_NAME = "fp_prefs_boot";
+    public static final String PREF_DETECTION_MODE = "detection_mode";
 
     private PrefsHelper() {}
+
+    public static int detectionMode(SharedPreferences sp) {
+        return DetectionMode.normalize(sp.getInt(PREF_DETECTION_MODE, DetectionMode.AUTO));
+    }
 
     public static float animSpeed(SharedPreferences sp) {
         if (sp.contains("anim_speed")) {
@@ -84,6 +89,7 @@ public final class PrefsHelper {
             SharedPreferences dst = ctx.createDeviceProtectedStorageContext()
                 .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE);
             SharedPreferences.Editor ed = dst.edit();
+            ed.putInt(PREF_DETECTION_MODE, detectionMode(src));
             ed.putBoolean(TouchDetectorOverlayService.PREF_UNLOCK_FALLBACK,
                 src.getBoolean(TouchDetectorOverlayService.PREF_UNLOCK_FALLBACK, true));
             ed.putInt("pos_x", src.getInt("pos_x", 540));

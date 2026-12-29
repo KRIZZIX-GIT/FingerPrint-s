@@ -388,9 +388,18 @@ public class LiquidDropView extends View {
         "    return half4(glassCol * alpha, alpha);\n" +
         "}";
 
-    private final RuntimeShader shader;
+    private static final String SHADER_TAG = "GlassFP-Shader";
+    private static volatile Bitmap dummyBgBitmap;
+
+    private RuntimeShader shader;
+    private boolean baseShaderFailed = false;
+    private boolean baseBgDirty = true;
     private RuntimeShader extraShader;
+    private int extraShaderMode = -1;
+    private int extraShaderFailedMode = -1;
     private Paint extraPaint;
+    private Paint fallbackRingPaint;
+    private Paint fallbackGlowPaint;
     private Shader currentBgShader;
     private boolean extraBgDirty = true;
     private boolean thumbnailMode = false;
@@ -543,9 +552,7 @@ private boolean animActive = false;
 
     public LiquidDropView(Context context) {
         super(context);
-        shader = new RuntimeShader(SHADER_SOURCE);
         paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        paint.setShader(shader);
 
         symbolBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         symbolBgPaint.setStyle(Paint.Style.FILL);
@@ -893,8 +900,8 @@ private boolean animActive = false;
         m.setScale(scale, scale);
         m.postTranslate(dx, dy);
         bgShader.setLocalMatrix(m);
-        shader.setInputShader("uBg", bgShader);
         currentBgShader = bgShader;
+        baseBgDirty = true;
         extraBgDirty = true;
         hasRealBg = true;
         bgShaderBound = true;
@@ -992,15 +999,7 @@ private boolean animActive = false;
             return;
         }
 
-        if (!bgShaderBound) {
-            Bitmap dummy = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
-            dummy.eraseColor(0xFF101C28);
-            currentBgShader = new BitmapShader(dummy, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-            shader.setInputShader("uBg", currentBgShader);
-            extraBgDirty = true;
-            bgShaderBound = true;
-        }
-        shader.setFloatUniform("uHasBg", hasRealBg ? 1f : 0f);
+        ensureDummyBackground();
 
         float baseDurationMs = baseDurationMs();
         long nowNs = System.nanoTime();
@@ -1032,27 +1031,7 @@ private boolean animActive = false;
             return;
         }
 
-        if (!bgShaderBound) {
-            Bitmap dummy = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
-            dummy.eraseColor(0xFF101C28);
-            currentBgShader = new BitmapShader(dummy, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-            shader.setInputShader("uBg", currentBgShader);
-            extraBgDirty = true;
-            bgShaderBound = true;
-        }
-        shader.setFloatUniform("uHasBg", hasRealBg ? 1f : 0f);
-
-        float maxDistX = Math.max(centerX, w - centerX);
-        float maxDistY = Math.max(centerY, h - centerY);
-        float screenMaxRadius = (float) Math.hypot(maxDistX, maxDistY) * 1.05f;
-
-        shader.setFloatUniform("uResolution", (float) w, (float) h);
-        shader.setFloatUniform("uScreenOffset", offsetX, offsetY);
-        shader.setFloatUniform("uCenter", centerX, centerY);
-        shader.setFloatUniform("uStartRadius", startRadius);
-        shader.setFloatUniform("uLocalMaxRadius", localMaxRadius);
-        shader.setFloatUniform("uScreenMaxRadius", screenMaxRadius);
-        shader.setFloatUniform("uMode", (float) animMode);
+        ensureDummyBackground();
 
         boolean newEffect = AnimationCatalog.isNewEffect(animMode);
         for (int i = 0; i < instanceCount; i++) {
@@ -1061,7 +1040,6 @@ private boolean animActive = false;
                 tailMode, tailDelayMs, instanceFrame);
             float progress = instanceFrame.progress;
             float frameAlpha = instanceFrame.alpha * overlapFade(i, nowNs);
-            shader.setFloatUniform("uProgress", progress);
 
             int fadeLayer = -1;
             if (frameAlpha < 0.999f) {
@@ -1070,7 +1048,7 @@ private boolean animActive = false;
             if (newEffect) {
                 drawExtra(canvas, w, h, progress);
             } else {
-                canvas.drawRect(0f, 0f, (float) w, (float) h, paint);
+                drawBaseShader(canvas, w, h, progress);
             }
             if (animMode == MODE_EMOJI) {
                 drawEmojiBurstParticles(canvas, progress);
@@ -1139,39 +1117,147 @@ private boolean animActive = false;
         }
     }
 
+    private static Bitmap getDummyBgBitmap() {
+        Bitmap b = dummyBgBitmap;
+        if (b == null || b.isRecycled()) {
+            b = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+            b.eraseColor(0xFF101C28);
+            dummyBgBitmap = b;
+        }
+        return b;
+    }
+
     private void ensureDummyBackground() {
-        if (!bgShaderBound) {
-            Bitmap dummy = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
-            dummy.eraseColor(0xFF101C28);
-            currentBgShader = new BitmapShader(dummy, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-            shader.setInputShader("uBg", currentBgShader);
+        if (!bgShaderBound || currentBgShader == null) {
+            currentBgShader = new BitmapShader(getDummyBgBitmap(), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            baseBgDirty = true;
             extraBgDirty = true;
             bgShaderBound = true;
         }
     }
 
+    private boolean ensureBaseShader() {
+        if (shader != null) return true;
+        if (baseShaderFailed) return false;
+        try {
+            shader = new RuntimeShader(SHADER_SOURCE);
+            paint.setShader(shader);
+            baseBgDirty = true;
+            return true;
+        } catch (Throwable t) {
+            baseShaderFailed = true;
+            android.util.Log.w(SHADER_TAG, "Base RuntimeShader compile failed, using 2D fallback: " + t);
+            return false;
+        }
+    }
+
+    private void drawBaseShader(Canvas canvas, int w, int h, float progress) {
+        ensureDummyBackground();
+        if (!ensureBaseShader()) {
+            drawFallbackEffect(canvas, w, h, progress);
+            return;
+        }
+        try {
+            if (baseBgDirty) {
+                shader.setInputShader("uBg", currentBgShader);
+                baseBgDirty = false;
+            }
+            float maxDistX = Math.max(centerX, w - centerX);
+            float maxDistY = Math.max(centerY, h - centerY);
+            float screenMaxRadius = (float) Math.hypot(maxDistX, maxDistY) * 1.05f;
+            shader.setFloatUniform("uHasBg", hasRealBg ? 1f : 0f);
+            shader.setFloatUniform("uResolution", (float) w, (float) h);
+            shader.setFloatUniform("uScreenOffset", offsetX, offsetY);
+            shader.setFloatUniform("uCenter", centerX, centerY);
+            shader.setFloatUniform("uStartRadius", startRadius);
+            shader.setFloatUniform("uLocalMaxRadius", localMaxRadius);
+            shader.setFloatUniform("uScreenMaxRadius", screenMaxRadius);
+            shader.setFloatUniform("uProgress", progress);
+            shader.setFloatUniform("uMode", (float) animMode);
+            canvas.drawRect(0f, 0f, (float) w, (float) h, paint);
+        } catch (Throwable t) {
+            baseShaderFailed = true;
+            shader = null;
+            android.util.Log.w(SHADER_TAG, "Base RuntimeShader draw failed, using 2D fallback: " + t);
+            drawFallbackEffect(canvas, w, h, progress);
+        }
+    }
+
     private void drawExtra(Canvas canvas, int w, int h, float progress) {
         ensureDummyBackground();
-        if (extraShader == null) {
-            extraShader = new RuntimeShader(ExtraAnimationShader.SOURCE);
-            extraPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            extraPaint.setShader(extraShader);
+        if (extraShaderFailedMode == animMode) {
+            drawFallbackEffect(canvas, w, h, progress);
+            return;
         }
-        if (extraBgDirty) {
-            extraShader.setInputShader("uBg", currentBgShader);
-            extraBgDirty = false;
+        try {
+            if (extraShader == null || extraShaderMode != animMode) {
+                String src = ExtraAnimationShader.sourceForMode(animMode);
+                extraShader = new RuntimeShader(src);
+                extraShaderMode = animMode;
+                if (extraPaint == null) extraPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                extraPaint.setShader(extraShader);
+                extraBgDirty = true;
+            }
+            if (extraBgDirty) {
+                extraShader.setInputShader("uBg", currentBgShader);
+                extraBgDirty = false;
+            }
+            float maxDistX = Math.max(centerX, w - centerX);
+            float maxDistY = Math.max(centerY, h - centerY);
+            extraShader.setFloatUniform("uHasBg", hasRealBg ? 1f : 0f);
+            extraShader.setFloatUniform("uResolution", (float) w, (float) h);
+            extraShader.setFloatUniform("uScreenOffset", offsetX, offsetY);
+            extraShader.setFloatUniform("uCenter", centerX, centerY);
+            extraShader.setFloatUniform("uLocalMaxRadius", localMaxRadius);
+            extraShader.setFloatUniform("uScreenMaxRadius", (float) Math.hypot(maxDistX, maxDistY) * 1.05f);
+            extraShader.setFloatUniform("uProgress", progress);
+            extraShader.setFloatUniform("uMode", (float) animMode);
+            canvas.drawRect(0f, 0f, (float) w, (float) h, extraPaint);
+        } catch (Throwable t) {
+            extraShaderFailedMode = animMode;
+            extraShader = null;
+            extraShaderMode = -1;
+            android.util.Log.w(SHADER_TAG, "Extra RuntimeShader failed for mode=" + animMode + ", using 2D fallback: " + t);
+            drawFallbackEffect(canvas, w, h, progress);
         }
-        float maxDistX = Math.max(centerX, w - centerX);
-        float maxDistY = Math.max(centerY, h - centerY);
-        extraShader.setFloatUniform("uHasBg", hasRealBg ? 1f : 0f);
-        extraShader.setFloatUniform("uResolution", (float) w, (float) h);
-        extraShader.setFloatUniform("uScreenOffset", offsetX, offsetY);
-        extraShader.setFloatUniform("uCenter", centerX, centerY);
-        extraShader.setFloatUniform("uLocalMaxRadius", localMaxRadius);
-        extraShader.setFloatUniform("uScreenMaxRadius", (float) Math.hypot(maxDistX, maxDistY) * 1.05f);
-        extraShader.setFloatUniform("uProgress", progress);
-        extraShader.setFloatUniform("uMode", (float) animMode);
-        canvas.drawRect(0f, 0f, (float) w, (float) h, extraPaint);
+    }
+
+    /** Pure 2D Canvas fallback when a budget GPU driver rejects RuntimeShader compilation. */
+    private void drawFallbackEffect(Canvas canvas, int w, int h, float progress) {
+        if (progress <= 0.001f || progress >= 0.999f) return;
+        float env = Math.min(1f, progress / 0.12f) * (1f - Math.max(0f, (progress - 0.58f) / 0.42f));
+        if (env <= 0.01f) return;
+        float eased = 1f - (float) Math.pow(1f - progress, 3.0);
+        float maxR = AnimationCatalog.isFullscreen(animMode)
+            ? (float) Math.hypot(Math.max(centerX, w - centerX), Math.max(centerY, h - centerY)) * 0.95f
+            : Math.max(24f, localMaxRadius);
+        float r = Math.max(4f, maxR * (0.14f + 0.86f * eased));
+
+        float hue = ((animMode * 37) % 360);
+        int accent = Color.HSVToColor(new float[]{hue, 0.72f, 1.0f});
+        int accent2 = Color.HSVToColor(new float[]{(hue + 48f) % 360f, 0.65f, 1.0f});
+
+        if (fallbackGlowPaint == null) {
+            fallbackGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fallbackGlowPaint.setStyle(Paint.Style.FILL);
+        }
+        int centerCol = Color.argb(Math.round(env * 140f), Color.red(accent), Color.green(accent), Color.blue(accent));
+        int midCol = Color.argb(Math.round(env * 70f), Color.red(accent2), Color.green(accent2), Color.blue(accent2));
+        fallbackGlowPaint.setShader(new RadialGradient(
+            centerX, centerY, r,
+            new int[]{centerCol, midCol, Color.TRANSPARENT},
+            new float[]{0f, 0.62f, 1f},
+            Shader.TileMode.CLAMP
+        ));
+        canvas.drawCircle(centerX, centerY, r, fallbackGlowPaint);
+
+        if (fallbackRingPaint == null) {
+            fallbackRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fallbackRingPaint.setStyle(Paint.Style.STROKE);
+        }
+        fallbackRingPaint.setStrokeWidth(Math.max(2f, maxR * 0.055f * (1.1f - 0.5f * eased)));
+        fallbackRingPaint.setColor(Color.argb(Math.round(env * 225f), Color.red(accent), Color.green(accent), Color.blue(accent)));
+        canvas.drawCircle(centerX, centerY, r * 0.88f, fallbackRingPaint);
     }
 
     private void drawThumbnail(Canvas canvas, int w, int h) {
@@ -1187,16 +1273,7 @@ private boolean animActive = false;
             drawExtra(canvas, w, h, progress);
             return;
         }
-        shader.setFloatUniform("uHasBg", hasRealBg ? 1f : 0f);
-        shader.setFloatUniform("uResolution", (float) w, (float) h);
-        shader.setFloatUniform("uScreenOffset", offsetX, offsetY);
-        shader.setFloatUniform("uCenter", centerX, centerY);
-        shader.setFloatUniform("uStartRadius", startRadius);
-        shader.setFloatUniform("uLocalMaxRadius", localMaxRadius);
-        shader.setFloatUniform("uScreenMaxRadius", (float) Math.hypot(Math.max(centerX, w - centerX), Math.max(centerY, h - centerY)) * 1.05f);
-        shader.setFloatUniform("uProgress", progress);
-        shader.setFloatUniform("uMode", (float) animMode);
-        canvas.drawRect(0f, 0f, (float) w, (float) h, paint);
+        drawBaseShader(canvas, w, h, progress);
         if (animMode == MODE_EMOJI) drawEmojiBurstParticles(canvas, progress);
     }
 

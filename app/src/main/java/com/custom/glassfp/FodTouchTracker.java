@@ -1,25 +1,25 @@
 package com.custom.glassfp;
 
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
 /**
- * Pure state machine that turns snapshots of the visible MIUI/HyperOS FOD windows into
+ * Pure state machine that turns snapshots of visible FOD / scanner-area windows into
  * "finger is on the scanner" signals.
  *
- *  - The idle icon window (GxzwIcon) may be visible all the time: it is learned as baseline and
- *    never triggers by itself.
- *  - A FOD animation window (GxzwAnim / gxzw_anim / HBM) that appears, or any FOD window that was
- *    not part of the baseline, means a finger landed on the sensor.
- *  - The idle icon becoming visible again after it was hidden (HyperOS hides it while scanning)
- *    is treated as a weak signal.
- *  - After a signal, nothing new fires until the FOD windows return to the baseline (finger up)
- *    or {@link #RELEASE_TIMEOUT_MS} passes.
+ *  - Idle icon windows (e.g. GxzwIcon) and idle scanner-area overlays are learned as baseline
+ *    and never trigger by themselves.
+ *  - A FOD animation window (GxzwAnim / HBM) that appears, any new FOD window, or any NEW
+ *    overlay window overlapping the scanner zone (even unnamed / root==null) means a finger
+ *    landed on the sensor.
+ *  - Bounds changes (e.g. idle 160x160 icon expanding to 360x360 animation) produce a new key
+ *    and therefore trigger immediately.
  */
 public final class FodTouchTracker {
     public static final long RELEASE_TIMEOUT_MS = 1_500L;
 
-    public enum Signal { NONE, FOD_WINDOW_APPEARED, FOD_ANIM_WINDOW, FOD_ICON_REAPPEARED }
+    public enum Signal { NONE, FOD_WINDOW_APPEARED, FOD_ANIM_WINDOW, FOD_ICON_REAPPEARED, SCANNER_OVERLAY_APPEARED }
 
     private final Set<String> baseline = new HashSet<>();
     private boolean baselineKnown = false;
@@ -47,12 +47,19 @@ public final class FodTouchTracker {
         iconHiddenDuringActive = false;
     }
 
+    /** Backwards-compatible 4-arg overload (named FOD windows only). */
+    public Signal onSnapshot(Set<String> iconKeys, Set<String> animKeys, long now, boolean fingerAlreadyDown) {
+        return onSnapshot(iconKeys, animKeys, Collections.<String>emptySet(), now, fingerAlreadyDown);
+    }
+
     /**
      * @param iconKeys keys of visible idle FOD icon windows
      * @param animKeys keys of visible FOD animation windows
+     * @param scannerOverlayKeys keys of unnamed/generic overlay windows overlapping the scanner zone
      * @param fingerAlreadyDown true if another source already reported the finger on the scanner
      */
-    public Signal onSnapshot(Set<String> iconKeys, Set<String> animKeys, long now, boolean fingerAlreadyDown) {
+    public Signal onSnapshot(Set<String> iconKeys, Set<String> animKeys,
+                             Set<String> scannerOverlayKeys, long now, boolean fingerAlreadyDown) {
         boolean iconVisible = !iconKeys.isEmpty();
         if (iconVisible) iconSeenBefore = true;
 
@@ -65,11 +72,11 @@ public final class FodTouchTracker {
             baseline.clear();
             baseline.addAll(iconKeys);
             baseline.addAll(animKeys);
+            baseline.addAll(scannerOverlayKeys);
             if (!animKeys.isEmpty() && !fingerAlreadyDown) {
-                // The animation window is already up on the first snapshot: finger on the sensor.
                 return start(Signal.FOD_ANIM_WINDOW, now, "anim window present at baseline " + animKeys);
             }
-            lastReason = "baseline learned icons=" + iconKeys + " anims=" + animKeys;
+            lastReason = "baseline learned icons=" + iconKeys + " anims=" + animKeys + " overlays=" + scannerOverlayKeys;
             return Signal.NONE;
         }
 
@@ -77,16 +84,17 @@ public final class FodTouchTracker {
         newAnims.removeAll(baseline);
         Set<String> newIcons = new HashSet<>(iconKeys);
         newIcons.removeAll(baseline);
+        Set<String> newOverlays = new HashSet<>(scannerOverlayKeys);
+        newOverlays.removeAll(baseline);
 
-        boolean atBaseline = newAnims.isEmpty() && newIcons.isEmpty();
+        boolean atBaseline = newAnims.isEmpty() && newIcons.isEmpty() && newOverlays.isEmpty();
         if (active) {
             if (!iconVisible && iconSeenBefore) iconHiddenDuringActive = true;
             if (atBaseline && (iconVisible || !iconSeenBefore)) {
-                // Back to idle: finger lifted.
                 active = false;
                 iconHiddenDuringActive = false;
-                // Learn windows that stayed (e.g. icon shown after first touch on AOD).
                 baseline.addAll(iconKeys);
+                baseline.addAll(scannerOverlayKeys);
             }
             lastReason = "fod press still active";
             return Signal.NONE;
@@ -98,8 +106,9 @@ public final class FodTouchTracker {
         if (!newIcons.isEmpty()) {
             return start(Signal.FOD_WINDOW_APPEARED, now, "new fod window " + newIcons);
         }
-        // The idle icon hiding / reappearing is NOT a trigger: HyperOS also hides it for AOD,
-        // notifications and the bouncer, which would cause false animations.
+        if (!newOverlays.isEmpty()) {
+            return start(Signal.SCANNER_OVERLAY_APPEARED, now, "new scanner-zone overlay " + newOverlays);
+        }
         lastReason = "no fod change";
         return Signal.NONE;
     }

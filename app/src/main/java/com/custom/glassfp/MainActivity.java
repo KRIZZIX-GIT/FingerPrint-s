@@ -618,8 +618,10 @@ public class MainActivity extends Activity {
         boolean overlayOk = Settings.canDrawOverlays(this);
 
         String romModeStr = active.isManualOverride ? tr("вручную", "manual") : tr("авто", "auto");
+        int curDetMode = PrefsHelper.detectionMode(prefs);
         String statusLine = tr("Прошивка: ", "ROM: ") + active.displayName(isRussianUi()) + " (" + romModeStr + ")"
             + "\nAndroid " + Build.VERSION.RELEASE + " (API " + active.sdkInt + ")"
+            + "\n" + tr("Распознавание: ", "Detection: ") + DetectionMode.shortName(curDetMode, isRussianUi())
             + "\n\n"
             + (a11yOk ? "✓ " : "✕ ") + tr("Спецвозможности", "Accessibility") + "   "
             + (batteryOk ? "✓ " : "✕ ") + tr("Батарея", "Battery") + "\n"
@@ -627,6 +629,7 @@ public class MainActivity extends Activity {
             + (overlayOk ? "✓ " : "○ ") + tr("Поверх окон", "Overlay fallback");
 
         List<String> actions = new ArrayList<>();
+        actions.add(tr("Способ распознавания нажатия", "Scanner press detection mode"));
         actions.add(tr("Выбрать прошивку вручную", "Choose ROM manually"));
         actions.add(tr("Определить прошивку автоматически заново", "Re-detect ROM automatically"));
         actions.add(tr("Запустить мастер настройки заново", "Re-run Setup Wizard"));
@@ -686,31 +689,57 @@ public class MainActivity extends Activity {
     }
 
     private void handleSettingsAction(int which, boolean a11yOk, DeviceCompatProfile active) {
-        if (true) {
-                if (which == 0) {
-                    showManualRomPicker(false);
-                } else if (which == 1) {
-                    prefs.edit().putString(DeviceCompatProfile.PREF_ROM_OVERRIDE, DeviceCompatProfile.OVERRIDE_AUTO).apply();
-                    DeviceCompatProfile fresh = DeviceCompatProfile.detectAuto();
-                    PrefsHelper.mirrorCriticalToDeviceProtected(this);
-                    updateProfileBadge();
-                    Toast.makeText(this,
-                        tr("Определено: ", "Detected: ") + fresh.displayName(isRussianUi()) + " • Android " + Build.VERSION.RELEASE,
-                        Toast.LENGTH_LONG).show();
-                } else if (which == 2) {
-                    showSetupWizard();
-                } else if (which == 3) {
-                    showPermissionsChecklist();
-                } else if (which == 4) {
-                    if (!a11yOk) {
-                        openAppInfoSettings();
-                    } else {
-                        tryOpenOemAutostart(active.rom);
-                    }
-                } else if (which == 5) {
-                    tryOpenOemAutostart(active.rom);
-                }
+        if (which == 0) {
+            showDetectionModePicker(null);
+        } else if (which == 1) {
+            showManualRomPicker(false);
+        } else if (which == 2) {
+            prefs.edit().putString(DeviceCompatProfile.PREF_ROM_OVERRIDE, DeviceCompatProfile.OVERRIDE_AUTO).apply();
+            DeviceCompatProfile fresh = DeviceCompatProfile.detectAuto();
+            PrefsHelper.mirrorCriticalToDeviceProtected(this);
+            updateProfileBadge();
+            Toast.makeText(this,
+                tr("Определено: ", "Detected: ") + fresh.displayName(isRussianUi()) + " • Android " + Build.VERSION.RELEASE,
+                Toast.LENGTH_LONG).show();
+        } else if (which == 3) {
+            showSetupWizard();
+        } else if (which == 4) {
+            showPermissionsChecklist();
+        } else if (which == 5) {
+            if (!a11yOk) {
+                openAppInfoSettings();
+            } else {
+                tryOpenOemAutostart(active.rom);
+            }
+        } else if (which == 6) {
+            tryOpenOemAutostart(active.rom);
         }
+    }
+
+    private void showDetectionModePicker(Runnable onChanged) {
+        boolean ru = isRussianUi();
+        int cur = PrefsHelper.detectionMode(prefs);
+        CharSequence[] items = new CharSequence[DetectionMode.COUNT];
+        for (int i = 0; i < DetectionMode.COUNT; i++) {
+            items[i] = DetectionMode.shortName(i, ru) + "\n" + DetectionMode.description(i, ru);
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(tr("Способ распознавания нажатия", "Scanner press detection mode"))
+            .setSingleChoiceItems(items, cur, (d, which) -> {
+                int chosen = DetectionMode.normalize(which);
+                prefs.edit().putInt(PrefsHelper.PREF_DETECTION_MODE, chosen).apply();
+                PrefsHelper.mirrorCriticalToDeviceProtected(this);
+                try {
+                    sendBroadcast(new Intent(TouchDetectorOverlayService.ACTION_REFRESH_STATE).setPackage(getPackageName()));
+                } catch (Throwable ignored) {}
+                Toast.makeText(this,
+                    tr("Режим: ", "Mode: ") + DetectionMode.shortName(chosen, ru),
+                    Toast.LENGTH_SHORT).show();
+                d.dismiss();
+                if (onChanged != null) onChanged.run();
+            })
+            .setNegativeButton(tr("Отмена", "Cancel"), null)
+            .show();
     }
 
     /** Attribution moved out of the main header into Settings → About. */
@@ -2089,6 +2118,15 @@ public class MainActivity extends Activity {
         scannerRow.addView(ult, s1);
         scannerRow.addView(opt, new LinearLayout.LayoutParams(0, dp(46), 1f));
         sheet.add(scannerRow);
+
+        sheet.add(HomeUi.sectionLabel(this, tr("Способ распознавания нажатия", "Press detection mode")), 10);
+        TextView detBtn = HomeUi.pillButton(this, "", false);
+        detBtn.setGravity(Gravity.CENTER_VERTICAL);
+        detBtn.setPadding(dp(16), dp(6), dp(16), dp(6));
+        Runnable paintDet = () -> detBtn.setText("🎯  " + DetectionMode.shortName(PrefsHelper.detectionMode(prefs), isRussianUi()) + "   ›");
+        paintDet.run();
+        detBtn.setOnClickListener(v -> showDetectionModePicker(paintDet));
+        sheet.add(detBtn, 4);
 
         sheet.add(sheetAction(tr("⌖  Автопозиция / Отцентровать", "⌖  Auto position / Re-center"),
             this::recenterToDefault, sheet, false), 10);
