@@ -102,6 +102,14 @@ public final class LockscreenDiagnosticsBuffer {
 
     // Pre-unlock signal counters for the current (or most recent) lockscreen session
     private int sessionWatcherTouches = 0;
+    private int sessionWatcherAccepted = 0;
+    private int sessionWatcherRejected = 0;
+    private int sessionCanceled = 0;
+    private int sessionTouchAreaDowns = 0;
+    private int totalWatcherAccepted = 0;
+    private int totalWatcherRejected = 0;
+    private int totalCanceled = 0;
+    private int totalTouchAreaDowns = 0;
     private int sessionA11yEvents = 0;
     private int sessionScannerNodes = 0;
     private int sessionHbmReadings = 0;
@@ -158,6 +166,11 @@ public final class LockscreenDiagnosticsBuffer {
             warnings.add(ru
                 ? "⚠ HyperOS: тип сканера стоит «Ультразвук», выберите «Оптика» (иначе отключена подсветка HBM)."
                 : "WARNING: HyperOS device has scanner_type=ultrasonic; set to Optical (HBM detector disabled).");
+        }
+        if (isHyperOs && DetectionMode.normalize(detectionMode) == DetectionMode.TOUCH_STRICT) {
+            warnings.add(ru
+                ? "⚠ HyperOS: режим «Зона сканера» не получает координаты касания (0,0) — выберите «Авто»."
+                : "WARNING: HyperOS hides touch coordinates (0,0); 'Scanner zone' cannot trigger — set Auto.");
         }
         if (DetectionMode.normalize(detectionMode) == DetectionMode.UNLOCK_ONLY) {
             warnings.add(ru
@@ -227,6 +240,8 @@ public final class LockscreenDiagnosticsBuffer {
                                                 boolean accepted, String reason) {
         if (sessionStartMs == 0L) sessionStartMs = uptimeMs;
         sessionWatcherTouches++;
+        if (accepted) { sessionWatcherAccepted++; totalWatcherAccepted++; }
+        else { sessionWatcherRejected++; totalWatcherRejected++; }
         notePreUnlockSignal(uptimeMs, "watcher(" + actionName + ")");
         String detail = String.format(Locale.US, "%s (%.0f,%.0f) %s reason=%s",
             actionName == null ? "?" : actionName, x, y,
@@ -286,6 +301,23 @@ public final class LockscreenDiagnosticsBuffer {
     }
 
     /** Records unlock and computes time delta from the first non-unlock signal in this session. */
+    public synchronized void recordCancel(long uptimeMs, String reason) {
+        sessionCanceled++;
+        totalCanceled++;
+        recordEvent(uptimeMs, "CANCEL", "cancel reason=" + (reason == null ? "" : reason));
+    }
+
+    public synchronized void recordTouchArea(long uptimeMs, float rawX, float rawY, TouchAreaSpec area,
+                                             boolean accepted, String reason) {
+        sessionTouchAreaDowns++;
+        totalTouchAreaDowns++;
+        notePreUnlockSignal(uptimeMs, "touch-area");
+        recordEvent(uptimeMs, "AREA", String.format(Locale.US,
+            "DOWN raw=(%.0f,%.0f) area=(%d,%d size=%d) %s reason=%s", rawX, rawY,
+            area == null ? -1 : area.cx, area == null ? -1 : area.cy, area == null ? -1 : area.size,
+            accepted ? "ACCEPT" : "REJECT", reason == null ? "" : reason));
+    }
+
     public synchronized void recordUnlock(long uptimeMs, String detail) {
         if (sessionStartMs == 0L) sessionStartMs = uptimeMs;
         long deltaMs = (firstPreUnlockSignalMs >= 0L && uptimeMs >= firstPreUnlockSignalMs)
@@ -365,6 +397,13 @@ public final class LockscreenDiagnosticsBuffer {
         sb.append("Active render path: ").append(activeRenderPath).append("\n");
         sb.append("Our max window layer: ").append(lastOurMaxLayer)
           .append(" (snapshot: ").append(lastSnapshotReason.isEmpty() ? "none" : lastSnapshotReason).append(")\n");
+        sb.append("Watcher: accepted ").append(totalWatcherAccepted)
+          .append(" / rejected ").append(totalWatcherRejected)
+          .append(" / canceled ").append(totalCanceled)
+          .append(" | touch-area downs ").append(totalTouchAreaDowns)
+          .append(" (session: accepted ").append(sessionWatcherAccepted)
+          .append(" / rejected ").append(sessionWatcherRejected)
+          .append(" / canceled ").append(sessionCanceled).append(")\n");
         sb.append("Сигналы до разблокировки: watcher ").append(sessionWatcherTouches)
           .append(" / a11y-events ").append(sessionA11yEvents)
           .append(" / scanner-nodes ").append(sessionScannerNodes)

@@ -109,6 +109,12 @@ public class MainActivity extends Activity {
             ringPaint.setStyle(Paint.Style.STROKE);
             ringPaint.setStrokeWidth(dp(1.8f));
             ringPaint.setColor(0x99FFFFFF);
+            areaPaint.setStyle(Paint.Style.STROKE);
+            areaPaint.setStrokeWidth(dp(2f));
+            areaPaint.setColor(0xEEFFC107);
+            areaPaint.setPathEffect(new android.graphics.DashPathEffect(new float[]{dp(8), dp(6)}, 0f));
+            areaFillPaint.setStyle(Paint.Style.FILL);
+            areaFillPaint.setColor(0x22FFC107);
 
             glowPaint.setStyle(Paint.Style.FILL);
             glowPaint.setColor(0x18FFFFFF);
@@ -119,7 +125,38 @@ public class MainActivity extends Activity {
             float r = iconSize * 0.48f;
             canvas.drawCircle(posX, posY, r, glowPaint);
             canvas.drawCircle(posX, posY, r, ringPaint);
+            if (shouldShowTouchAreaOutline()) {
+                TouchAreaSpec a = currentTouchAreaSpec();
+                float half = a.size / 2f;
+                canvas.drawRect(a.cx - half, a.cy - half, a.cx + half, a.cy + half, areaFillPaint);
+                canvas.drawRect(a.cx - half, a.cy - half, a.cx + half, a.cy + half, areaPaint);
+                float c = Math.min(half, dp(14));
+                canvas.drawLine(a.cx - c, a.cy, a.cx + c, a.cy, areaPaint);
+                canvas.drawLine(a.cx, a.cy - c, a.cx, a.cy + c, areaPaint);
+            }
         }
+    }
+
+    private final Paint areaPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint areaFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private boolean touchAreaEditing = false;
+    private boolean areaDragging = false;
+
+    private TouchAreaSpec currentTouchAreaSpec() {
+        int cx = prefs.contains(TouchAreaSpec.PREF_X) ? prefs.getInt(TouchAreaSpec.PREF_X, posX) : posX;
+        int cy = prefs.contains(TouchAreaSpec.PREF_Y) ? prefs.getInt(TouchAreaSpec.PREF_Y, posY) : posY;
+        return new TouchAreaSpec(cx, cy, prefs.getInt(TouchAreaSpec.PREF_SIZE, TouchAreaSpec.defaultSize(iconSize)));
+    }
+
+    private boolean shouldShowTouchAreaOutline() {
+        return touchAreaEditing
+            || PrefsHelper.detectionMode(prefs) == DetectionMode.TOUCH_AREA;
+    }
+
+    private void saveTouchArea(int cx, int cy, int size) {
+        prefs.edit().putInt(TouchAreaSpec.PREF_X, cx).putInt(TouchAreaSpec.PREF_Y, cy)
+            .putInt(TouchAreaSpec.PREF_SIZE, TouchAreaSpec.clampSize(size)).apply();
+        if (targetRing != null) targetRing.invalidate();
     }
 
     @Override
@@ -195,6 +232,13 @@ public class MainActivity extends Activity {
         previewDropView.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    if (touchAreaEditing) {
+                        areaDragging = true;
+                        int[] sz0 = WallpaperExtractor.screenSize(this);
+                        TouchAreaSpec a0 = currentTouchAreaSpec();
+                        saveTouchArea(clampCoord((int) event.getX(), 0, sz0[0]), clampCoord((int) event.getY(), 0, sz0[1]), a0.size);
+                        return true;
+                    }
                     if (previewControls != null && previewControls.isEyeMode()) {
                         PrefsHelper.applyTiming(MainActivity.this, previewDropView);
                         previewDropView.triggerDrop(null);
@@ -210,6 +254,12 @@ public class MainActivity extends Activity {
                     }
                     return false;
                 case MotionEvent.ACTION_MOVE:
+                    if (touchAreaEditing && areaDragging) {
+                        int[] sz1 = WallpaperExtractor.screenSize(this);
+                        saveTouchArea(clampCoord((int) event.getX(), 0, sz1[0]), clampCoord((int) event.getY(), 0, sz1[1]), currentTouchAreaSpec().size);
+                        if (touchAreaReadoutRefresh != null) touchAreaReadoutRefresh.run();
+                        return true;
+                    }
                     if (isDragging) {
                         int[] sz = WallpaperExtractor.screenSize(this);
                         posX = clampCoord((int) event.getX(), 0, sz[0]);
@@ -222,6 +272,10 @@ public class MainActivity extends Activity {
                     return false;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
+                    if (areaDragging) {
+                        areaDragging = false;
+                        return true;
+                    }
                     if (isDragging) {
                         isDragging = false;
                         savePrefs();
@@ -789,7 +843,7 @@ public class MainActivity extends Activity {
                 warnSb.append(w).append("\n");
             }
             report = "=== FingerPrint-s Diagnostics ===\n"
-                + "App: 2.9.3-nonroot (API " + Build.VERSION.SDK_INT + ", Android " + Build.VERSION.RELEASE + ")\n"
+                + "App: 2.9.4-nonroot (API " + Build.VERSION.SDK_INT + ", Android " + Build.VERSION.RELEASE + ")\n"
                 + "Device: " + Build.MANUFACTURER + " / " + Build.BRAND + " / " + Build.MODEL + "\n"
                 + "ROM profile: " + p.rom + " (hyperOsFod=" + p.hyperOsFodHandling() + ")\n"
                 + "Detection: " + DetectionMode.shortName(dm, false)
@@ -1966,6 +2020,71 @@ public class MainActivity extends Activity {
         }
     }
 
+    private Runnable touchAreaReadoutRefresh;
+
+    private void addTouchAreaSection(HomeUi.Sheet sheet) {
+        sheet.add(HomeUi.sectionLabel(this, tr("Область нажатия (режим «Область нажатия») · жёлтый пунктир",
+            "Touch area ('Touch area' mode) · yellow dashed outline")), 10);
+        TextView info = HomeUi.text(this, "", 13, HomeUi.ACCENT, true);
+        sheet.add(info, 2);
+        LinearLayout row = HomeUi.hrow(this);
+        TextView minus = HomeUi.stepButton(this, "−");
+        SeekBar sizeSlider = new SeekBar(this);
+        sizeSlider.setMax(TouchAreaSpec.MAX_SIZE - TouchAreaSpec.MIN_SIZE);
+        sizeSlider.setProgressTintList(ColorStateList.valueOf(colPrimary));
+        sizeSlider.setThumbTintList(ColorStateList.valueOf(colPrimary));
+        TextView plus = HomeUi.stepButton(this, "+");
+        row.addView(minus, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        row.addView(sizeSlider, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        row.addView(plus, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        sheet.add(row, 2);
+        LinearLayout btns = HomeUi.hrow(this);
+        TextView dragBtn = HomeUi.pillButton(this, "", false);
+        TextView resetBtn = HomeUi.pillButton(this, tr("К сканеру", "To scanner"), false);
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, dp(44), 1.4f);
+        b1.rightMargin = dp(8);
+        btns.addView(dragBtn, b1);
+        btns.addView(resetBtn, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        sheet.add(btns, 6);
+        final boolean[] updating = {false};
+        Runnable refresh = () -> {
+            TouchAreaSpec a = currentTouchAreaSpec();
+            info.setText(tr("Центр: ", "Centre: ") + a.cx + ", " + a.cy + tr("   Размер: ", "   Size: ") + a.size);
+            updating[0] = true;
+            sizeSlider.setProgress(a.size - TouchAreaSpec.MIN_SIZE);
+            updating[0] = false;
+            dragBtn.setText(touchAreaEditing
+                ? tr("✋ Коснитесь превью, чтобы поставить центр (вкл.)", "✋ Tap preview to place centre (on)")
+                : tr("✋ Переместить область касанием превью", "✋ Move area by tapping the preview"));
+        };
+        touchAreaReadoutRefresh = refresh;
+        refresh.run();
+        sizeSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (!fromUser || updating[0]) return;
+                TouchAreaSpec a = currentTouchAreaSpec();
+                saveTouchArea(a.cx, a.cy, p + TouchAreaSpec.MIN_SIZE);
+                TouchAreaSpec b = currentTouchAreaSpec();
+                info.setText(tr("Центр: ", "Centre: ") + b.cx + ", " + b.cy + tr("   Размер: ", "   Size: ") + b.size);
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { touchAreaEditing = true; refresh.run(); }
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        minus.setOnClickListener(v -> { TouchAreaSpec a = currentTouchAreaSpec(); saveTouchArea(a.cx, a.cy, a.size - 10); refresh.run(); });
+        plus.setOnClickListener(v -> { TouchAreaSpec a = currentTouchAreaSpec(); saveTouchArea(a.cx, a.cy, a.size + 10); refresh.run(); });
+        dragBtn.setOnClickListener(v -> { touchAreaEditing = !touchAreaEditing; refresh.run(); targetRing.invalidate(); });
+        resetBtn.setOnClickListener(v -> {
+            saveTouchArea(posX, posY, TouchAreaSpec.defaultSize(iconSize));
+            refresh.run();
+        });
+        sheet.dialog.setOnDismissListener(d -> {
+            touchAreaEditing = false;
+            touchAreaReadoutRefresh = null;
+            targetRing.invalidate();
+            refreshHomeSummaries();
+        });
+    }
+
     private void showPositionSheet() {
         final HomeUi.Sheet sheet = new HomeUi.Sheet(this, tr("⌖  Позиция и размер", "⌖  Position & size"), tr("Закрыть", "Close"));
         positionSheet = sheet;
@@ -2013,6 +2132,7 @@ public class MainActivity extends Activity {
         xy.addView(yMinus, new LinearLayout.LayoutParams(st, st));
         xy.addView(yVal, new LinearLayout.LayoutParams(0, -2, 1f));
         xy.addView(yPlus, new LinearLayout.LayoutParams(st, st));
+        addTouchAreaSection(sheet);
         sheet.add(HomeUi.sectionLabel(this, tr("Положение · можно перетащить значок пальцем", "Position · you can also drag the icon")), 10);
         sheet.add(xy);
 
@@ -2259,6 +2379,27 @@ public class MainActivity extends Activity {
         detBtn.setOnClickListener(v -> showDetectionModePicker(paintDet));
         sheet.add(detBtn, 4);
         sheet.add(configWarnView, 6);
+
+        TextView heurBtn = HomeUi.pillButton(this, "", false);
+        heurBtn.setGravity(Gravity.CENTER_VERTICAL);
+        heurBtn.setPadding(dp(16), dp(6), dp(16), dp(6));
+        Runnable paintHeur = () -> heurBtn.setText(tr("🧪  Фильтр ложных касаний HyperOS: ", "🧪  HyperOS false-touch filter: ")
+            + (prefs.getBoolean(TouchDetectorOverlayService.PREF_HYPEROS_HEURISTICS, true) ? tr("ВКЛ", "ON") : tr("ВЫКЛ", "OFF")));
+        paintHeur.run();
+        heurBtn.setOnClickListener(v -> {
+            boolean next = !prefs.getBoolean(TouchDetectorOverlayService.PREF_HYPEROS_HEURISTICS, true);
+            prefs.edit().putBoolean(TouchDetectorOverlayService.PREF_HYPEROS_HEURISTICS, next).apply();
+            paintHeur.run();
+        });
+        sheet.add(heurBtn, 4);
+        TextView areaBtn = HomeUi.pillButton(this, tr("🟨  Настроить область нажатия", "🟨  Configure touch area"), false);
+        areaBtn.setOnClickListener(v -> {
+            sheet.dialog.dismiss();
+            showPositionSheet();
+            touchAreaEditing = true;
+            targetRing.invalidate();
+        });
+        sheet.add(areaBtn, 4);
 
         sheet.add(HomeUi.sectionLabel(this, tr("Режим отрисовки (HyperOS)", "Render mode (HyperOS)")), 10);
         TextView renderBtn = HomeUi.pillButton(this, "", false);

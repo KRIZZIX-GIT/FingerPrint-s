@@ -45,6 +45,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     public static final int SCANNER_ULTRASONIC = 1;
     private static final String LOG_TAG = "GlassFP";
     public static final String PREF_UNLOCK_FALLBACK = "unlock_fallback_enabled";
+    /** HyperOS (0,0) false-positive heuristics (default on). */
+    public static final String PREF_HYPEROS_HEURISTICS = "hyperos_touch_heuristics";
     public static final String ACTION_REFRESH_STATE = "com.custom.glassfp.ACTION_REFRESH_STATE";
 
     private static final long WALLPAPER_SYNC_MS = 60_000L;
@@ -149,6 +151,13 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private boolean bouncerShown = false;
     private long lastBouncerScanMs = 0L;
     private boolean iconHiddenByTouch = false;
+    private final HyperOsObfTouchFilter hyperObfFilter = new HyperOsObfTouchFilter();
+    private boolean lastWatcherTouchWasHyperObf = false;
+    private boolean hyperObfAnimPending = false;
+    private boolean hyperObfArmAfterStart = false;
+    private long hyperObfAnimGen = -1L;
+    private View touchAreaView;
+    private boolean touchAreaAttached = false;
     private final UnlockSourceTracker unlockSrc = new UnlockSourceTracker();
     /** One press = one animation: every trigger source goes through this gate. */
     private final TriggerGate triggerGate = new TriggerGate();
@@ -196,7 +205,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         String miuiVer = readSysProp("ro.miui.ui.version.name");
         String osVer = readSysProp("ro.mi.os.version.name");
         StringBuilder sb = new StringBuilder();
-        sb.append("App: 2.9.3-nonroot (API ").append(Build.VERSION.SDK_INT)
+        sb.append("App: 2.9.4-nonroot (API ").append(Build.VERSION.SDK_INT)
           .append(", Android ").append(Build.VERSION.RELEASE).append(")\n");
         sb.append("Device: ").append(Build.MANUFACTURER).append(" / ").append(Build.BRAND)
           .append(" / ").append(Build.MODEL).append("\n");
@@ -693,6 +702,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     resetState(true);
                     uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
                     unmountTouchWatcher();
+                    unmountTouchArea("screen-off");
                     destroyOverlay("screen-off");
                     keepIconWhileScreenOff();
                     break;
@@ -723,6 +733,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     };
 
     private void resetState(boolean locked) {
+        hyperObfFilter.reset();
+        hyperObfAnimPending = false;
         prevLocked = locked;
         animActive = false;
         unlockHandled = false;
@@ -809,6 +821,14 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                         syncIconOverlay();
                     });
                 }
+                if (PrefsHelper.PREF_DETECTION_MODE.equals(key) || TouchAreaSpec.PREF_X.equals(key)
+                    || TouchAreaSpec.PREF_Y.equals(key) || TouchAreaSpec.PREF_SIZE.equals(key)
+                    || "pos_x".equals(key) || "pos_y".equals(key)) {
+                    uiHandler.post(() -> {
+                        unmountTouchArea("prefs-changed");
+                        syncTouchArea();
+                    });
+                }
             };
             sp.registerOnSharedPreferenceChangeListener(prefListener);
         } catch (Throwable ignored) {}
@@ -872,6 +892,38 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
     }
 
+    /** v2.9.4: mode-aware decision; on HyperOS Auto accepts obfuscated (0,0). */
+    static boolean outsideTouchCountsAsScannerV294(float x, float y, boolean nearScanner, boolean hyperOs, int detectionMode) {
+        if (isObfuscatedOutsideCoord(x, y)) {
+            return DetectionMode.acceptObfuscatedOutsideTouchV294(detectionMode);
+        }
+        return DetectionMode.acceptExactOutsideTouch(detectionMode) && nearScanner;
+    }
+
+    private boolean heuristicsEnabled() {
+        try {
+            return PrefsHelper.getPrefs(this).getBoolean(PREF_HYPEROS_HEURISTICS, true);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private boolean isDisplayFullyOn() {
+        try {
+            Display d = displayManager != null ? displayManager.getDisplay(Display.DEFAULT_DISPLAY) : null;
+            if (d == null) return isScreenOn();
+            int st = d.getState();
+            return st == Display.STATE_ON || st == Display.STATE_ON_SUSPEND;
+        } catch (Throwable t) {
+            return isScreenOn();
+        }
+    }
+
+    private boolean displayOverlayPathActiveForDetection() {
+        return Build.VERSION.SDK_INT >= 34 && !displayOverlayFallbackActive
+            && OverlayRenderMode.shouldUseDisplayOverlay(currentRenderMode(), isHyperOs(), Build.VERSION.SDK_INT);
+    }
+
     private boolean isNearScanner(MotionEvent ev) {
         float x = (ev.getRawX() != 0f) ? ev.getRawX() : ev.getX();
         float y = (ev.getRawY() != 0f) ? ev.getRawY() : ev.getY();
@@ -879,16 +931,38 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         boolean near = !obf && isPointNearScanner(x, y);
         boolean hyper = profile().hyperOsFodHandling();
         int mode = currentDetectionMode();
-        boolean counts = outsideTouchCountsAsScanner(x, y, near, hyper, mode);
+        boolean counts = outsideTouchCountsAsScannerV294(x, y, near, hyper, mode);
+        long now = SystemClock.uptimeMillis();
         String reason;
+        lastWatcherTouchWasHyperObf = false;
         if (mode == DetectionMode.UNLOCK_ONLY) {
             reason = "mode=unlock-only";
+        } else if (mode == DetectionMode.TOUCH_AREA) {
+            counts = false;
+            reason = "mode=touch-area(watcher-ignored)";
         } else if (obf) {
-            reason = counts ? "obf-accepted" : (hyper ? "obf-hyperos-ignored" : "obf-strict-ignored");
+            if (hyper && counts) {
+                // HyperOS Auto / Any: (0,0) is how scanner presses arrive. Apply best-effort filters in Auto.
+                boolean heur = mode == DetectionMode.AUTO && heuristicsEnabled();
+                HyperOsObfTouchFilter.Verdict v = hyperObfFilter.evaluate(now, heur, isLocked(),
+                    isScreenOn() && isDisplayFullyOn(), bouncerShown);
+                counts = v.accept;
+                reason = v.reason;
+                if (counts) {
+                    lastWatcherTouchWasHyperObf = true;
+                    if (mode != DetectionMode.AUTO) reason = "obf-hyperos-accepted(mode=any)";
+                    else if (!heur) reason = "obf-hyperos-accepted-heuristics-off";
+                    reason += displayOverlayPathActiveForDetection()
+                        ? " render=display-overlay" : " render=no-display-overlay(accepted-anyway)";
+                }
+            } else if (counts) {
+                reason = "obf-accepted";
+            } else {
+                reason = hyper ? "obf-hyperos-ignored(mode=" + DetectionMode.shortName(mode, false) + ")" : "obf-strict-ignored";
+            }
         } else {
             reason = near ? (counts ? "near-scanner" : "mode-ignores-touch") : "outside-scanner-zone";
         }
-        long now = SystemClock.uptimeMillis();
         diagBuffer.recordWatcherTouch(now, motionActionName(ev.getActionMasked()), x, y, counts, reason);
         Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " mode=" + mode
             + " watcher-touch at (" + x + "," + y + ")"
@@ -896,6 +970,66 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             + " (" + reason + ")");
         return counts;
     }
+
+
+    private static String safeCs(CharSequence cs) { return cs == null ? "" : cs.toString(); }
+
+    private String eventTextSafe(AccessibilityEvent event) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            if (event.getText() != null) for (CharSequence c : event.getText()) if (c != null) sb.append(c).append(' ');
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private void handleHyperOsHeuristicEvent(AccessibilityEvent event) {
+        long now = SystemClock.uptimeMillis();
+        String pkg = safeCs(event.getPackageName());
+        String cancel = hyperObfFilter.onA11yEvent(now, pkg, event.getEventType(), safeCs(event.getClassName()),
+            safeCs(event.getContentDescription()), eventTextSafe(event), isLocked(), getPackageName());
+        if (cancel != null) cancelHyperObfAnimation(cancel);
+    }
+
+    private void cancelHyperObfAnimation(String reason) {
+        boolean startedNew = hyperObfFilter.pendingStartedNewAnimation();
+        hyperObfFilter.disarmCancelWatch();
+        long now = SystemClock.uptimeMillis();
+        if (!isLocked()) return;
+        if (!hyperObfAnimPending || !animActive || hyperObfAnimGen != animGen) {
+            diagBuffer.recordEvent(now, "CANCEL", "skip reason=" + reason + " (touch did not start a new animation)");
+            flushDiagnostics();
+            return;
+        }
+        hyperObfAnimPending = false;
+        diagBuffer.recordCancel(now, reason);
+        Log.i(TriggerGate.TAG, "nonroot hyperos obf-touch cancel reason=" + reason);
+        final long gen = animGen;
+        final LiquidDropView v = dropView;
+        final DisplayOverlaySurface surf = animSurface;
+        uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
+        final int steps = 6;
+        for (int i = 1; i <= steps; i++) {
+            final float a = 1f - (float) i / steps;
+            final boolean last = i == steps;
+            uiHandler.postDelayed(() -> {
+                if (gen != animGen) return;
+                if (surf != null) surf.setAlpha(a);
+                if (v != null && surf == null) v.setAlpha(a);
+                if (last && gen == animGen) {
+                    destroyOverlay("hyperos-obf-cancel:" + reason);
+                    scannerTouched = false;
+                    triggerGate.onFingerUp("hyperos-obf-cancel", SystemClock.uptimeMillis());
+                    iconCtl.onAuthFailed(SystemClock.uptimeMillis());
+                    applyIconVisibility();
+                }
+            }, HyperOsObfTouchFilter.CANCEL_FADE_MS * i / steps);
+        }
+        flushDiagnostics();
+    }
+
+    // ------------------------------------------------------------------ Touch area mode
 
     private void maybeDumpScannerZoneNodes(String why) {
         if (!isLocked() || !isScreenOn()) return;
@@ -1207,6 +1341,90 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         return new int[]{dm.widthPixels, dm.heightPixels};
     }
 
+    private TouchAreaSpec currentTouchArea() {
+        SharedPreferences sp = PrefsHelper.getPrefs(this);
+        int cx = sp.contains(TouchAreaSpec.PREF_X) ? sp.getInt(TouchAreaSpec.PREF_X, 540)
+            : sp.getInt("pos_x", 540);
+        int cy = sp.contains(TouchAreaSpec.PREF_Y) ? sp.getInt(TouchAreaSpec.PREF_Y, 1750)
+            : sp.getInt("pos_y", 1750);
+        int def = TouchAreaSpec.defaultSize(sp.getInt("icon_size", sp.getInt("size", 260)));
+        return new TouchAreaSpec(cx, cy, sp.getInt(TouchAreaSpec.PREF_SIZE, def));
+    }
+
+    private void syncTouchArea() {
+        long now = SystemClock.uptimeMillis();
+        boolean shade = hyperObfFilter.isShadeExpanded(now);
+        boolean want = TouchAreaSpec.shouldMount(currentDetectionMode(), isLocked(), isScreenOn(),
+            bouncerShown, shade, blockedByNonFp);
+        if (!want) {
+            unmountTouchArea("not-needed");
+            return;
+        }
+        if (touchAreaAttached && touchAreaView != null) return;
+        mountTouchArea();
+    }
+
+    private void mountTouchArea() {
+        unmountTouchArea("remount");
+        final TouchAreaSpec area = currentTouchArea();
+        try {
+            View v = new View(this);
+            v.setOnTouchListener((view, ev) -> {
+                int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    float rx = ev.getRawX();
+                    float ry = ev.getRawY();
+                    long now = SystemClock.uptimeMillis();
+                    boolean ok = isLocked() && isScreenOn() && !bouncerShown && !blockedByNonFp;
+                    diagBuffer.recordTouchArea(now, rx, ry, area, ok,
+                        ok ? "area-down" : "area-down-rejected(locked=" + isLocked() + ",bouncer=" + bouncerShown + ")");
+                    if (ok) {
+                        scannerTouched = true;
+                        lastTouchMs = now;
+                        unlockSrc.onScannerTouch(now);
+                        uiHandler.post(this::onScannerFingerDown);
+                        uiHandler.post(() -> onLockscreenTouch("touch-area"));
+                    }
+                }
+                // Consume the whole gesture so nothing leaks to whatever is underneath.
+                return true;
+            });
+            WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                area.size, area.size,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            );
+            params.gravity = Gravity.TOP | Gravity.START;
+            params.x = area.left();
+            params.y = area.top();
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            wm.addView(v, params);
+            touchAreaView = v;
+            touchAreaAttached = true;
+            diagBuffer.recordEvent(SystemClock.uptimeMillis(), "AREA",
+                "touch-area mounted at (" + area.cx + "," + area.cy + ") size=" + area.size);
+        } catch (Throwable t) {
+            touchAreaView = null;
+            touchAreaAttached = false;
+            diagBuffer.recordEvent(SystemClock.uptimeMillis(), "AREA", "touch-area mount failed: " + t.getMessage());
+        }
+    }
+
+    private void unmountTouchArea(String why) {
+        if (touchAreaView != null) {
+            try { wm.removeViewImmediate(touchAreaView); } catch (Throwable ignored) {}
+            if (touchAreaAttached) {
+                diagBuffer.recordEvent(SystemClock.uptimeMillis(), "AREA", "touch-area unmounted (" + why + ")");
+            }
+        }
+        touchAreaView = null;
+        touchAreaAttached = false;
+    }
+
     private void mountTouchWatcher() {
         if (touchWatcher != null || !isLocked() || !isScreenOn()) return;
         try {
@@ -1435,6 +1653,10 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private void onLockscreenTouch(String source) {
         long now = SystemClock.uptimeMillis();
+        boolean hyperObfTouch = lastWatcherTouchWasHyperObf && source != null
+            && (source.equals("outside-touch") || source.equals("watcher-down"));
+        lastWatcherTouchWasHyperObf = false;
+        hyperObfArmAfterStart = false;
         if (bouncerShown) {
             Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " " + source + " ignored: bouncer shown");
             return;
@@ -1450,6 +1672,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         // trigger after a quiet gap since the last trigger event of any source.
         boolean start = triggerGate.onSignal(source, now);
         logGate(source, start);
+        hyperObfArmAfterStart = hyperObfTouch && start && heuristicsEnabled()
+            && currentDetectionMode() == DetectionMode.AUTO;
         if (!start) {
             // Same press reported again by this or another source: keep the current instance.
             if (isAttached && dropView != null) {
@@ -1462,10 +1686,21 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
         uiHandler.postDelayed(lockscreenTimeoutRunnable, LOCKSCREEN_TIMEOUT_MS);
         playAnimation(true);
+        if (hyperObfArmAfterStart) {
+            hyperObfArmAfterStart = false;
+            if (animActive) {
+                hyperObfFilter.armCancelWatch(now, true);
+                hyperObfAnimPending = true;
+                hyperObfAnimGen = animGen;
+            }
+        }
     }
 
     private void onUnlocked() {
         long unlockNow = SystemClock.uptimeMillis();
+        hyperObfFilter.disarmCancelWatch();
+        hyperObfAnimPending = false;
+        unmountTouchArea("unlock");
         if (unlockHandled) return;
         if (lastUnlockUptimeMs > 0L && (unlockNow - lastUnlockUptimeMs) < TriggerGate.UNLOCK_DEDUPE_MS) {
             diagBuffer.recordEvent(unlockNow, "UNLOCK",
@@ -1745,12 +1980,17 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (!isScreenOn()) {
             if (!animActive) destroyOverlay("a11y-screen-off");
+            unmountTouchArea("screen-off");
             return;
         }
         if (event == null) return;
 
         boolean lockedNow = isLocked();
         updateBouncerState(event);
+        if (lockedNow && (profile().hyperOsFodHandling() || DetectionMode.usesTouchArea(currentDetectionMode()))) {
+            handleHyperOsHeuristicEvent(event);
+        }
+        syncTouchArea();
         maybeScanFodWindows(event);
         if (lockedNow) {
             long evNow = SystemClock.uptimeMillis();
@@ -2210,6 +2450,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         uiHandler.removeCallbacksAndMessages(null);
         bgPool.shutdown();
         unmountTouchWatcher();
+        unmountTouchArea("destroy");
         unmountIconOverlay();
         if (prefListener != null) {
             try {
