@@ -10,8 +10,8 @@ android {
         applicationId = "com.custom.glassfp"
         minSdk = 33
         targetSdk = 34
-        versionCode = 250
-        versionName = "2.5-nonroot"
+        versionCode = 260
+        versionName = "2.6-nonroot"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

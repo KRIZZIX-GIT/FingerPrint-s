@@ -83,6 +83,144 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private long lastAnimMs = 0L;
     private long animGen = 0L;
     private long lastIconRecheckMs = 0L;
+    private final IconVisibilityController iconCtl =
+        new IconVisibilityController(IconVisibilityController.NONROOT_FALLBACK_MS);
+    private boolean bouncerShown = false;
+    private long lastBouncerScanMs = 0L;
+    private boolean iconHiddenByTouch = false;
+
+    private final Runnable iconVisibilityTick = new Runnable() {
+        @Override public void run() {
+            applyIconVisibility();
+        }
+    };
+
+    private void scheduleIconVisibilityTick() {
+        uiHandler.removeCallbacks(iconVisibilityTick);
+        long d = iconCtl.nextCheckDelay(SystemClock.uptimeMillis());
+        if (d >= 0L) uiHandler.postDelayed(iconVisibilityTick, Math.max(16L, d + 5L));
+    }
+
+    /** Shows or hides (without unmounting) the icon according to the visibility state machine. */
+    private void applyIconVisibility() {
+        long now = SystemClock.uptimeMillis();
+        iconCtl.onKeyguardLocked(isLocked(), now);
+        boolean visible = iconCtl.isVisible(now);
+        if (iconOverlayView != null && iconOverlayAttached) {
+            if (visible) {
+                if (iconHiddenByTouch || iconOverlayView.getVisibility() != View.VISIBLE) {
+                    iconHiddenByTouch = false;
+                    iconOverlayView.resetIdleIcon();
+                    iconOverlayView.setVisibility(View.VISIBLE);
+                    iconOverlayView.setAlpha(0f);
+                    iconOverlayView.animate().alpha(1f).setDuration(140L).start();
+                }
+            } else if (!iconHiddenByTouch) {
+                iconHiddenByTouch = true;
+                iconOverlayView.animate().cancel();
+                iconOverlayView.setAlpha(0f);
+                iconOverlayView.setVisibility(View.INVISIBLE);
+            }
+        } else if (visible && isLocked() && isScreenOn() && !blockedByNonFp) {
+            syncIconOverlay();
+        }
+        scheduleIconVisibilityTick();
+    }
+
+    private void onScannerFingerDown() {
+        iconCtl.onFingerDown(SystemClock.uptimeMillis());
+        applyIconVisibility();
+    }
+
+    /** Non-root has no finger-up event: treat the failed-attempt message / timeout as release. */
+    private void onScannerAttemptFailed() {
+        iconCtl.onAuthFailed(SystemClock.uptimeMillis());
+        // Check shortly after: restore only if still locked and the bouncer is not shown.
+        uiHandler.postDelayed(() -> {
+            if (!isLocked()) iconCtl.onAuthSucceeded(SystemClock.uptimeMillis());
+            applyIconVisibility();
+        }, 220L);
+        applyIconVisibility();
+    }
+
+    private boolean scanBouncerTree(android.view.accessibility.AccessibilityNodeInfo node, int depth, int[] budget) {
+        if (node == null || depth > 14 || budget[0]-- <= 0) return false;
+        try {
+            String id = node.getViewIdResourceName();
+            String cls = node.getClassName() == null ? null : node.getClassName().toString();
+            String txt = node.getText() == null ? null : node.getText().toString();
+            String desc = node.getContentDescription() == null ? null : node.getContentDescription().toString();
+            if (node.isVisibleToUser() && BouncerDetector.matchesBouncer(id, cls, txt, desc)) return true;
+            int n = node.getChildCount();
+            for (int i = 0; i < n; i++) {
+                android.view.accessibility.AccessibilityNodeInfo ch = node.getChild(i);
+                if (ch == null) continue;
+                boolean found = scanBouncerTree(ch, depth + 1, budget);
+                try { ch.recycle(); } catch (Throwable ignored) {}
+                if (found) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private boolean detectBouncerInWindows() {
+        int[] budget = new int[]{400};
+        try {
+            java.util.List<android.view.accessibility.AccessibilityWindowInfo> wins = getWindows();
+            if (wins != null) {
+                for (android.view.accessibility.AccessibilityWindowInfo w : wins) {
+                    if (w == null) continue;
+                    android.view.accessibility.AccessibilityNodeInfo root = w.getRoot();
+                    if (root == null) continue;
+                    CharSequence pkg = root.getPackageName();
+                    boolean sys = BouncerDetector.isSystemUiPackage(pkg == null ? "" : pkg.toString());
+                    boolean found = sys && scanBouncerTree(root, 0, budget);
+                    try { root.recycle(); } catch (Throwable ignored) {}
+                    if (found) return true;
+                }
+                if (wins.size() > 0) return false;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            return scanBouncerTree(getRootInActiveWindow(), 0, budget);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void updateBouncerState(AccessibilityEvent event) {
+        int type = event.getEventType();
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            && type != AccessibilityEvent.TYPE_WINDOWS_CHANGED) return;
+        String pkg = event.getPackageName() == null ? "" : event.getPackageName().toString();
+        if (!BouncerDetector.isSystemUiPackage(pkg)) return;
+        if (!isLocked()) {
+            setBouncerShown(false);
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        String cls = event.getClassName() == null ? null : event.getClassName().toString();
+        String desc = event.getContentDescription() == null ? null : event.getContentDescription().toString();
+        String txt = eventText(event);
+        if (BouncerDetector.matchesBouncer(null, cls, txt, desc)) {
+            setBouncerShown(true);
+            lastBouncerScanMs = now;
+            return;
+        }
+        if (now - lastBouncerScanMs < 120L) return;
+        lastBouncerScanMs = now;
+        setBouncerShown(detectBouncerInWindows());
+    }
+
+    private void setBouncerShown(boolean shown) {
+        if (shown == bouncerShown) return;
+        bouncerShown = shown;
+        Log.i(LOG_TAG, "bouncer " + (shown ? "shown" : "hidden"));
+        iconCtl.onBouncerShown(shown, SystemClock.uptimeMillis());
+        if (shown && animActive && isLocked()) destroyOverlay("bouncer-shown");
+        applyIconVisibility();
+    }
 
     private Bitmap wallpaperCache;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -102,7 +240,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     };
 
     private final Runnable recheckIconOverlayRunnable = () -> {
-        if (isLocked() && isScreenOn() && !blockedByNonFp && !animActive) {
+        if (isLocked() && isScreenOn() && !blockedByNonFp) {
             if (iconOverlayView == null || !iconOverlayAttached || !iconOverlayView.isAttachedToWindow()) {
                 Log.i(LOG_TAG, "iconOverlay watchdog: re-mounting missing lockscreen icon");
                 unmountIconOverlay();
@@ -113,8 +251,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private void scheduleIconOverlayWatchdog() {
         uiHandler.removeCallbacks(recheckIconOverlayRunnable);
-        uiHandler.postDelayed(recheckIconOverlayRunnable, 350L);
-        uiHandler.postDelayed(recheckIconOverlayRunnable, 950L);
+        uiHandler.postDelayed(recheckIconOverlayRunnable, 250L);
+        uiHandler.postDelayed(recheckIconOverlayRunnable, 500L);
     }
 
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
@@ -389,6 +527,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
                     scannerTouched = true;
                     lastTouchMs = SystemClock.uptimeMillis();
+                    if (bouncerShown) return false;
+                    uiHandler.post(this::onScannerFingerDown);
                     uiHandler.post(this::onLockscreenTouch);
                 }
                 return false;
@@ -436,7 +576,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         int displayState = display != null ? display.getState() : Display.STATE_ON;
         boolean displayOff = displayState == Display.STATE_OFF || displayState == Display.STATE_DOZE
             || displayState == Display.STATE_DOZE_SUSPEND;
-        if (!isLocked() || !isScreenOn() || displayOff || blockedByNonFp || animActive) {
+        if (!isLocked() || !isScreenOn() || displayOff || blockedByNonFp) {
             unmountIconOverlay();
             return;
         }
@@ -447,11 +587,24 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             return;
         }
         if (iconOverlayAttached && iconOverlayView != null && iconOverlayView.isAttachedToWindow()) {
-            iconOverlayView.setAlpha(1f);
-            iconOverlayView.setVisibility(View.VISIBLE);
+            boolean visible = iconCtl.isVisible(SystemClock.uptimeMillis());
+            if (visible) {
+                iconOverlayView.setAlpha(1f);
+                iconOverlayView.setVisibility(View.VISIBLE);
+                iconHiddenByTouch = false;
+            } else {
+                iconOverlayView.setAlpha(0f);
+                iconOverlayView.setVisibility(View.INVISIBLE);
+                iconHiddenByTouch = true;
+            }
             return;
         }
         mountIconOverlay(sp, iconType);
+        if (!iconCtl.isVisible(SystemClock.uptimeMillis()) && iconOverlayView != null) {
+            iconOverlayView.setAlpha(0f);
+            iconOverlayView.setVisibility(View.INVISIBLE);
+            iconHiddenByTouch = true;
+        }
     }
 
     private void mountIconOverlay(SharedPreferences sp, int iconType) {
@@ -533,6 +686,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private void onLockscreenTouch() {
         long now = SystemClock.uptimeMillis();
+        if (bouncerShown) return;
+        if (isLocked() && isScreenOn()) onScannerFingerDown();
         if (!isScreenOn() || !isLocked() || blockedByNonFp) {
             Log.i(LOG_TAG, "onLockscreenTouch rejected: screenOn=" + isScreenOn() + " locked=" + isLocked()
                 + " blockedByNonFp=" + blockedByNonFp);
@@ -753,12 +908,21 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         if (event == null) return;
 
         boolean lockedNow = isLocked();
+        updateBouncerState(event);
         if (lockedNow) {
             if (!prevLocked) {
                 unlockHandled = false;
                 blockedByNonFp = false;
+                iconCtl.onKeyguardLocked(true, SystemClock.uptimeMillis());
             }
             detectNonFingerprintEvent(event);
+            {
+                String fcls = event.getClassName() != null ? event.getClassName().toString() : "";
+                String fdesc = event.getContentDescription() != null ? event.getContentDescription().toString() : "";
+                if (iconCtl.isSuppressed() && isFailedFingerprintMessage(fcls, fdesc, eventText(event))) {
+                    onScannerAttemptFailed();
+                }
+            }
             if (blockedByNonFp) {
                 prevLocked = true;
                 return;
@@ -789,6 +953,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
 
         if (prevLocked && !lockedNow) {
+            iconCtl.onAuthSucceeded(SystemClock.uptimeMillis());
+            setBouncerShown(false);
             onUnlocked();
             return;
         }
@@ -811,6 +977,10 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     }
 
     private void playAnimation(boolean requireLocked) {
+        if (requireLocked && bouncerShown) {
+            Log.i(LOG_TAG, "playAnimation skipped: bouncer shown");
+            return;
+        }
         if ((requireLocked && (!isScreenOn() || !isLocked())) || blockedByNonFp) {
             Log.i(LOG_TAG, "playAnimation skipped: requireLocked=" + requireLocked + " screenOn=" + isScreenOn()
                 + " locked=" + isLocked() + " blockedByNonFp=" + blockedByNonFp);
@@ -821,7 +991,6 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         lastAnimMs = SystemClock.uptimeMillis();
         final long gen = ++animGen;
         animActive = true;
-        unmountIconOverlay();
 
         if (isAttached && dropView != null) {
             dropView.triggerDrop(() -> onAnimationDone(gen));
@@ -952,7 +1121,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
         if (isLocked() && isScreenOn() && !blockedByNonFp) {
             syncIconOverlay();
-            scheduleIconOverlayWatchdog();
+            applyIconVisibility();
         }
     }
 
