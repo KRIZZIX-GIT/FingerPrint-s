@@ -72,12 +72,17 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             iconOverlayView.resetIdleIcon();
             iconOverlayView.setAlpha(1f);
             iconOverlayView.setVisibility(View.VISIBLE);
+            iconOverlayView.prepareForWake();
             iconHiddenByTouch = false;
         }
     }
 
     private void preShowIconOnWake() {
         if (!isLocked() || blockedByNonFp) return;
+        if (!bouncerShown) {
+            // The finger that touched the scanner before/while the screen was off is gone by wake.
+            iconCtl.onScreenOffWhileLocked(SystemClock.uptimeMillis());
+        }
         if (iconOverlayView == null || !iconOverlayAttached || !iconOverlayView.isAttachedToWindow()) {
             syncIconOverlay();
         }
@@ -90,6 +95,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             }
             iconOverlayView.setVisibility(View.VISIBLE);
             iconOverlayView.setAlpha(1f);
+            iconOverlayView.prepareForWake();
         }
     }
 
@@ -123,6 +129,13 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private long lastBouncerScanMs = 0L;
     private boolean iconHiddenByTouch = false;
     private final UnlockSourceTracker unlockSrc = new UnlockSourceTracker();
+    /** One press = one animation: every trigger source goes through this gate. */
+    private final TriggerGate triggerGate = new TriggerGate();
+
+    private void logGate(String source, boolean start) {
+        Log.i(TriggerGate.TAG, "nonroot " + source + " decision=" + (start ? "START" : "CONTINUE")
+            + " | " + triggerGate.lastDecision() + " running=" + (dropView != null && dropView.isRunning()));
+    }
 
     private final Runnable iconVisibilityTick = new Runnable() {
         @Override public void run() {
@@ -169,6 +182,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     /** Non-root has no finger-up event: treat the failed-attempt message / timeout as release. */
     private void onScannerAttemptFailed() {
+        triggerGate.onFingerUp("a11y-failed-attempt", SystemClock.uptimeMillis());
         iconCtl.onAuthFailed(SystemClock.uptimeMillis());
         unlockSrc.onAuthFailed(SystemClock.uptimeMillis());
         // Check shortly after: restore only if still locked and the bouncer is not shown.
@@ -315,7 +329,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     preShowIconOnWake();
                     if (awake && !animActive) mountTouchWatcher();
                 }
-            } else if (state == Display.STATE_OFF) {
+            } else if (state == Display.STATE_OFF || doze) {
                 // Keep the custom icon attached and visible while locked, so it is already on
                 // screen when the display wakes (no stock-icon flash).
                 keepIconWhileScreenOff();
@@ -372,7 +386,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                         if (recentAodTouch) {
                             scannerTouched = true;
                             lastTouchMs = prevTouchTime;
-                            onLockscreenTouch();
+                            onLockscreenTouch("screen-on-replay");
                         } else {
                             syncIconOverlay();
                             scheduleIconOverlayWatchdog();
@@ -386,6 +400,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     break;
                 }
                 case Intent.ACTION_SCREEN_OFF:
+                    triggerGate.reset();
                     resetState(true);
                     uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
                     unmountTouchWatcher();
@@ -573,7 +588,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     unlockSrc.onScannerTouch(lastTouchMs);
                     if (bouncerShown) return false;
                     uiHandler.post(this::onScannerFingerDown);
-                    uiHandler.post(this::onLockscreenTouch);
+                    uiHandler.post(() -> onLockscreenTouch(action == MotionEvent.ACTION_OUTSIDE
+                        ? "outside-touch" : "watcher-down"));
                 }
                 return false;
             });
@@ -671,6 +687,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             view.setPreviewMode(false);
             view.setAlpha(1f);
             view.setVisibility(View.VISIBLE);
+            view.setLayerType(View.LAYER_TYPE_HARDWARE, null);
             view.setGeometry(box / 2f, box / 2f, iconSize, iconSize);
             view.setIconCrop(cropScale, cropDx, cropDy);
             File gifFile = PrefsHelper.isUserUnlocked(this) ? new File(getFilesDir(), "custom_fp_icon.gif") : null;
@@ -728,9 +745,12 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
     }
 
-    private void onLockscreenTouch() {
+    private void onLockscreenTouch(String source) {
         long now = SystemClock.uptimeMillis();
-        if (bouncerShown) return;
+        if (bouncerShown) {
+            Log.i(TriggerGate.TAG, "nonroot " + source + " ignored: bouncer shown");
+            return;
+        }
         if (isLocked() && isScreenOn()) onScannerFingerDown();
         if (!isScreenOn() || !isLocked() || blockedByNonFp) {
             Log.i(LOG_TAG, "onLockscreenTouch rejected: screenOn=" + isScreenOn() + " locked=" + isLocked()
@@ -738,8 +758,16 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             destroyOverlay("lockscreen-touch-rejected");
             return;
         }
-        // Re-trigger allowed while an animation is playing: a new instance starts immediately.
-        if (lastAnimMs > 0L && (now - lastAnimMs) < TOUCH_COOLDOWN_MS) {
+        // One press = one animation. Non-root sources have no finger-up, so a new press is a
+        // trigger after a quiet gap since the last trigger event of any source.
+        boolean start = triggerGate.onSignal(source, now);
+        logGate(source, start);
+        if (!start) {
+            // Same press reported again by this or another source: keep the current instance.
+            if (isAttached && dropView != null) {
+                uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
+                uiHandler.postDelayed(lockscreenTimeoutRunnable, LOCKSCREEN_TIMEOUT_MS);
+            }
             return;
         }
 
@@ -771,13 +799,16 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
         blockedByNonFp = false;
 
-        if (isAttached && dropView != null && dropView.isRunning()) {
+        boolean running = isAttached && dropView != null && dropView.isRunning();
+        boolean startNew = triggerGate.onUnlockTransition("unlock-transition", now, running);
+        logGate("unlock-transition", startNew);
+        if (running) {
             Log.i(LOG_TAG, "onUnlocked: continuing animation onto home screen");
             dropView.onUnlockTransition();
             return;
         }
 
-        if (!animActive) {
+        if (startNew && !animActive) {
             playAnimation(false);
             return;
         }
@@ -980,7 +1011,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 scannerTouched = true;
                 lastTouchMs = SystemClock.uptimeMillis();
                 unlockSrc.onScannerTouch(lastTouchMs);
-                onLockscreenTouch();
+                onLockscreenTouch("a11y-fingerprint");
             }
         }
 
