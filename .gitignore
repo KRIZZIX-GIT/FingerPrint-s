@@ -26,4 +26,3 @@ build/
 app/build/
 .gradle/
 .kotlin/
-*.idsig

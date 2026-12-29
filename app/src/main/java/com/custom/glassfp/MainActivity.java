@@ -137,10 +137,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final String HYPEROS_NOTICE_RU =
+        "HyperOS/MIUI не поддерживается: система не передаёт приложениям касания сканера отпечатка. Используйте версию Magisk (root).";
+    private static final String HYPEROS_NOTICE_EN =
+        "HyperOS/MIUI is not supported: the system does not pass fingerprint scanner touches to apps. Please use the Magisk (root) version.";
+
     private final Paint areaPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint areaFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean touchAreaEditing = false;
     private boolean areaDragging = false;
+    private Runnable touchAreaReadoutRefresh;
 
     private TouchAreaSpec currentTouchAreaSpec() {
         int cx = prefs.contains(TouchAreaSpec.PREF_X) ? prefs.getInt(TouchAreaSpec.PREF_X, posX) : posX;
@@ -156,6 +162,7 @@ public class MainActivity extends Activity {
     private void saveTouchArea(int cx, int cy, int size) {
         prefs.edit().putInt(TouchAreaSpec.PREF_X, cx).putInt(TouchAreaSpec.PREF_Y, cy)
             .putInt(TouchAreaSpec.PREF_SIZE, TouchAreaSpec.clampSize(size)).apply();
+        PrefsHelper.mirrorCriticalToDeviceProtected(this);
         if (targetRing != null) targetRing.invalidate();
     }
 
@@ -237,6 +244,7 @@ public class MainActivity extends Activity {
                         int[] sz0 = WallpaperExtractor.screenSize(this);
                         TouchAreaSpec a0 = currentTouchAreaSpec();
                         saveTouchArea(clampCoord((int) event.getX(), 0, sz0[0]), clampCoord((int) event.getY(), 0, sz0[1]), a0.size);
+                        if (touchAreaReadoutRefresh != null) touchAreaReadoutRefresh.run();
                         return true;
                     }
                     if (previewControls != null && previewControls.isEyeMode()) {
@@ -393,6 +401,22 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams tilesLp = new LinearLayout.LayoutParams(-1, -2);
         tilesLp.topMargin = dp(8);
         topCard.addView(tiles, tilesLp);
+
+        if (DeviceCompatProfile.get().isUnsupportedHyperOsMiui()) {
+            TextView notice = new TextView(this);
+            notice.setText(tr(HYPEROS_NOTICE_RU, HYPEROS_NOTICE_EN));
+            notice.setTextColor(0xFFFFE082);
+            notice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            notice.setPadding(dp(12), dp(10), dp(12), dp(10));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0x33FFC107);
+            bg.setCornerRadius(dp(14));
+            bg.setStroke(dp(1), 0x66FFC107);
+            notice.setBackground(bg);
+            LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(-1, -2);
+            nLp.topMargin = dp(8);
+            topCard.addView(notice, nLp);
+        }
 
         FrameLayout.LayoutParams tcLp = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP);
@@ -577,6 +601,9 @@ public class MainActivity extends Activity {
             .setTitle(tr("Шаг 1 из 2 • Прошивка", "Step 1 of 2 • ROM"))
             .setMessage(tr("Обнаружено:\n", "Detected:\n")
                 + detectedLine + "\n\n"
+                + (auto.isUnsupportedHyperOsMiui()
+                    ? tr(HYPEROS_NOTICE_RU, HYPEROS_NOTICE_EN) + "\n\n"
+                    : "")
                 + auto.shortSummary(isRussianUi()) + "\n\n"
                 + tr("Прошивка определена правильно?", "Was your ROM detected correctly?"))
             .setCancelable(false)
@@ -672,12 +699,8 @@ public class MainActivity extends Activity {
         boolean overlayOk = Settings.canDrawOverlays(this);
 
         String romModeStr = active.isManualOverride ? tr("вручную", "manual") : tr("авто", "auto");
-        int curDetMode = PrefsHelper.detectionMode(prefs);
-        int curRenderMode = PrefsHelper.renderMode(prefs);
         String statusLine = tr("Прошивка: ", "ROM: ") + active.displayName(isRussianUi()) + " (" + romModeStr + ")"
             + "\nAndroid " + Build.VERSION.RELEASE + " (API " + active.sdkInt + ")"
-            + "\n" + tr("Распознавание: ", "Detection: ") + DetectionMode.shortName(curDetMode, isRussianUi())
-            + "\n" + tr("Отрисовка: ", "Render: ") + OverlayRenderMode.shortName(curRenderMode, isRussianUi())
             + "\n\n"
             + (a11yOk ? "✓ " : "✕ ") + tr("Спецвозможности", "Accessibility") + "   "
             + (batteryOk ? "✓ " : "✕ ") + tr("Батарея", "Battery") + "\n"
@@ -685,9 +708,6 @@ public class MainActivity extends Activity {
             + (overlayOk ? "✓ " : "○ ") + tr("Поверх окон", "Overlay fallback");
 
         List<String> actions = new ArrayList<>();
-        actions.add(tr("Способ распознавания нажатия", "Scanner press detection mode"));
-        actions.add(tr("Режим отрисовки (HyperOS)", "Overlay render mode (HyperOS)"));
-        actions.add(tr("Диагностика (окна и триггеры)", "Diagnostics (windows & triggers)"));
         actions.add(tr("Выбрать прошивку вручную", "Choose ROM manually"));
         actions.add(tr("Определить прошивку автоматически заново", "Re-detect ROM automatically"));
         actions.add(tr("Запустить мастер настройки заново", "Re-run Setup Wizard"));
@@ -695,8 +715,7 @@ public class MainActivity extends Activity {
         if (!a11yOk) {
             actions.add(tr("2. О приложении (если спец. возможности заблокированы)", "2. App info (if Accessibility is blocked)"));
         }
-        if (active.rom == DeviceCompatProfile.RomFamily.HYPEROS_MIUI
-            || active.rom == DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS
+        if (active.rom == DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS
             || active.rom == DeviceCompatProfile.RomFamily.ONE_UI) {
             actions.add(tr("Открыть Автозапуск прошивки (OEM)", "Open ROM Autostart settings (OEM)"));
         }
@@ -747,152 +766,31 @@ public class MainActivity extends Activity {
     }
 
     private void handleSettingsAction(int which, boolean a11yOk, DeviceCompatProfile active) {
-        if (which == 0) {
-            showDetectionModePicker(null);
-        } else if (which == 1) {
-            showRenderModePicker(null);
-        } else if (which == 2) {
-            showDiagnosticsDialog();
-        } else if (which == 3) {
-            showManualRomPicker(false);
-        } else if (which == 4) {
-            prefs.edit().putString(DeviceCompatProfile.PREF_ROM_OVERRIDE, DeviceCompatProfile.OVERRIDE_AUTO).apply();
-            DeviceCompatProfile fresh = DeviceCompatProfile.detectAuto();
-            PrefsHelper.mirrorCriticalToDeviceProtected(this);
-            updateProfileBadge();
-            Toast.makeText(this,
-                tr("Определено: ", "Detected: ") + fresh.displayName(isRussianUi()) + " • Android " + Build.VERSION.RELEASE,
-                Toast.LENGTH_LONG).show();
-        } else if (which == 5) {
-            showSetupWizard();
-        } else if (which == 6) {
-            showPermissionsChecklist();
-        } else if (which == 7) {
-            if (!a11yOk) {
-                openAppInfoSettings();
-            } else {
-                tryOpenOemAutostart(active.rom);
-            }
-        } else if (which == 8) {
-            tryOpenOemAutostart(active.rom);
-        }
-    }
-
-    private void showDetectionModePicker(Runnable onChanged) {
-        boolean ru = isRussianUi();
-        int cur = PrefsHelper.detectionMode(prefs);
-        CharSequence[] items = new CharSequence[DetectionMode.COUNT];
-        for (int i = 0; i < DetectionMode.COUNT; i++) {
-            items[i] = DetectionMode.shortName(i, ru) + "\n" + DetectionMode.description(i, ru);
-        }
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(tr("Способ распознавания нажатия", "Scanner press detection mode"))
-            .setSingleChoiceItems(items, cur, (d, which) -> {
-                int chosen = DetectionMode.normalize(which);
-                prefs.edit().putInt(PrefsHelper.PREF_DETECTION_MODE, chosen).apply();
-                PrefsHelper.mirrorCriticalToDeviceProtected(this);
-                try {
-                    sendBroadcast(new Intent(TouchDetectorOverlayService.ACTION_REFRESH_STATE).setPackage(getPackageName()));
-                } catch (Throwable ignored) {}
-                Toast.makeText(this,
-                    tr("Режим: ", "Mode: ") + DetectionMode.shortName(chosen, ru),
-                    Toast.LENGTH_SHORT).show();
-                d.dismiss();
-                if (onChanged != null) onChanged.run();
-            })
-            .setNegativeButton(tr("Отмена", "Cancel"), null)
-            .show();
-    }
-
-    private void showRenderModePicker(Runnable onChanged) {
-        boolean ru = isRussianUi();
-        int cur = PrefsHelper.renderMode(prefs);
-        CharSequence[] items = new CharSequence[OverlayRenderMode.COUNT];
-        for (int i = 0; i < OverlayRenderMode.COUNT; i++) {
-            items[i] = OverlayRenderMode.shortName(i, ru) + "\n" + OverlayRenderMode.description(i, ru);
-        }
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(tr("Режим отрисовки (HyperOS)", "Overlay render mode (HyperOS)"))
-            .setSingleChoiceItems(items, cur, (d, which) -> {
-                int chosen = OverlayRenderMode.normalize(which);
-                prefs.edit().putInt(PrefsHelper.PREF_RENDER_MODE, chosen).apply();
-                PrefsHelper.mirrorCriticalToDeviceProtected(this);
-                try {
-                    sendBroadcast(new Intent(TouchDetectorOverlayService.ACTION_REFRESH_STATE).setPackage(getPackageName()));
-                } catch (Throwable ignored) {}
-                Toast.makeText(this,
-                    tr("Отрисовка: ", "Render: ") + OverlayRenderMode.shortName(chosen, ru),
-                    Toast.LENGTH_SHORT).show();
-                d.dismiss();
-                if (onChanged != null) onChanged.run();
-            })
-            .setNegativeButton(tr("Отмена", "Cancel"), null)
-            .show();
-    }
-
-    private void showDiagnosticsDialog() {
-        String saved = PrefsHelper.loadDiagnosticsReport(this);
-        final String report;
-        if (saved == null || saved.trim().isEmpty()) {
-            DeviceCompatProfile p = DeviceCompatProfile.resolve(this);
-            boolean optical = prefs.getInt("scanner_type", p.defaultScannerType())
-                == TouchDetectorOverlayService.SCANNER_OPTICAL;
-            int dm = PrefsHelper.detectionMode(prefs);
-            StringBuilder warnSb = new StringBuilder();
-            for (String w : LockscreenDiagnosticsBuffer.buildConfigWarnings(p.hyperOsFodHandling(), optical, dm, false)) {
-                warnSb.append(w).append("\n");
-            }
-            report = "=== FingerPrint-s Diagnostics ===\n"
-                + "App: 2.9.4-nonroot (API " + Build.VERSION.SDK_INT + ", Android " + Build.VERSION.RELEASE + ")\n"
-                + "Device: " + Build.MANUFACTURER + " / " + Build.BRAND + " / " + Build.MODEL + "\n"
-                + "ROM profile: " + p.rom + " (hyperOsFod=" + p.hyperOsFodHandling() + ")\n"
-                + "Detection: " + DetectionMode.shortName(dm, false)
-                + " | Render: " + OverlayRenderMode.shortName(PrefsHelper.renderMode(prefs), false) + "\n"
-                + "Scanner: type=" + (optical ? "optical" : "ultrasonic") + "\n"
-                + warnSb.toString() + "\n"
-                + tr(
-                    "Данных с экрана блокировки пока нет.\n"
-                    + "1. Заблокируйте телефон.\n"
-                    + "2. Приложите палец к сканеру отпечатка и разблокируйте.\n"
-                    + "3. Снова откройте «Диагностика» и нажмите «Скопировать».",
-                    "No lockscreen capture yet.\n"
-                    + "1. Lock your phone.\n"
-                    + "2. Touch the fingerprint scanner and unlock.\n"
-                    + "3. Re-open Diagnostics and tap Copy."
-                );
-        } else {
-            report = saved;
-        }
-
-        ScrollView scroll = new ScrollView(this);
-        TextView tv = new TextView(this);
-        tv.setText(report);
-        tv.setTextColor(colOnSurface);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        tv.setTypeface(Typeface.MONOSPACE);
-        tv.setTextIsSelectable(true);
-        tv.setPadding(dp(18), dp(14), dp(18), dp(14));
-        scroll.addView(tv);
-
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(tr("📋 Диагностика экрана блокировки", "📋 Lockscreen Diagnostics"))
-            .setView(scroll)
-            .setPositiveButton(tr("Скопировать", "Copy"), (d, w) -> {
-                try {
-                    android.content.ClipboardManager cm =
-                        (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                    if (cm != null) {
-                        cm.setPrimaryClip(android.content.ClipData.newPlainText("FingerPrint-s Diagnostics", report));
-                        Toast.makeText(this, tr("Диагностика скопирована", "Diagnostics copied"), Toast.LENGTH_SHORT).show();
+        if (true) {
+                if (which == 0) {
+                    showManualRomPicker(false);
+                } else if (which == 1) {
+                    prefs.edit().putString(DeviceCompatProfile.PREF_ROM_OVERRIDE, DeviceCompatProfile.OVERRIDE_AUTO).apply();
+                    DeviceCompatProfile fresh = DeviceCompatProfile.detectAuto();
+                    PrefsHelper.mirrorCriticalToDeviceProtected(this);
+                    updateProfileBadge();
+                    Toast.makeText(this,
+                        tr("Определено: ", "Detected: ") + fresh.displayName(isRussianUi()) + " • Android " + Build.VERSION.RELEASE,
+                        Toast.LENGTH_LONG).show();
+                } else if (which == 2) {
+                    showSetupWizard();
+                } else if (which == 3) {
+                    showPermissionsChecklist();
+                } else if (which == 4) {
+                    if (!a11yOk) {
+                        openAppInfoSettings();
+                    } else {
+                        tryOpenOemAutostart(active.rom);
                     }
-                } catch (Throwable ignored) {}
-            })
-            .setNeutralButton(tr("Очистить", "Clear"), (d, w) -> {
-                PrefsHelper.clearDiagnosticsReport(this);
-                Toast.makeText(this, tr("Очищено", "Cleared"), Toast.LENGTH_SHORT).show();
-            })
-            .setNegativeButton(tr("Закрыть", "Close"), null)
-            .show();
+                } else if (which == 5) {
+                    tryOpenOemAutostart(active.rom);
+                }
+        }
     }
 
     /** Attribution moved out of the main header into Settings → About. */
@@ -948,10 +846,6 @@ public class MainActivity extends Activity {
 
         String tips;
         switch (rom) {
-            case HYPEROS_MIUI:
-                tips = tr("Xiaomi HyperOS / MIUI: включите «Автозапуск» и выберите для батареи «Нет ограничений». Разрешите показывать всплывающие окна, если прошивка это предлагает.",
-                          "Xiaomi HyperOS / MIUI: enable Autostart and set battery saver to 'No restrictions'. Allow pop-up windows if the ROM offers this option.");
-                break;
             case OXYGEN_COLOR_OS:
                 tips = tr("OnePlus / OPPO / Realme: разрешите автозапуск и фоновую активность в настройках батареи приложения.",
                           "OnePlus / OPPO / Realme: allow auto launch and background activity in the app's battery settings.");
@@ -1036,12 +930,6 @@ public class MainActivity extends Activity {
         Intent[] candidates;
         if (rom == DeviceCompatProfile.RomFamily.ONE_UI) {
             candidates = new Intent[]{
-                new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))
-            };
-        } else if (rom == DeviceCompatProfile.RomFamily.HYPEROS_MIUI) {
-            candidates = new Intent[]{
-                new Intent().setComponent(new ComponentName("com.miui.securitycenter",
-                    "com.miui.permcenter.autostart.AutoStartManagementActivity")),
                 new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))
             };
         } else {
@@ -1449,8 +1337,8 @@ public class MainActivity extends Activity {
             new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(title)
                 .setMessage(tr(
-                    "Служба активна! Для надёжной работы после перезагрузки и на One UI / HyperOS / Nothing OS рекомендуем отключить оптимизацию батареи («Без ограничений»).",
-                    "Service is active! For reliable auto-start after reboot (and on One UI / HyperOS / Nothing OS), we recommend disabling battery optimization ('Unrestricted')."
+                    "Служба активна! Для надёжной работы после перезагрузки и на One UI / Nothing OS рекомендуем отключить оптимизацию батареи («Без ограничений»).",
+                    "Service is active! For reliable auto-start after reboot (and on One UI / Nothing OS), we recommend disabling battery optimization ('Unrestricted')."
                 ))
                 .setPositiveButton(tr("Отключить ограничение", "Disable optimization"), (d, w) -> {
                     try {
@@ -1470,8 +1358,8 @@ public class MainActivity extends Activity {
             new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(title)
                 .setMessage(tr(
-                    "Служба и автозапуск готовы! Дополнительно можно выдать «Поверх других окон» — это резервный слой оверлея для прошивок One UI / HyperOS.",
-                    "Service & auto-start ready! Optionally grant 'Display over other apps' as a fallback overlay layer for One UI / HyperOS."
+                    "Служба и автозапуск готовы! Дополнительно можно выдать «Поверх других окон» — это резервный слой оверлея для прошивок One UI.",
+                    "Service & auto-start ready! Optionally grant 'Display over other apps' as a fallback overlay layer for One UI."
                 ))
                 .setPositiveButton(tr("Открыть разрешение", "Open permission"), (d, w) -> {
                     try {
@@ -1486,8 +1374,8 @@ public class MainActivity extends Activity {
 
         String romHint = "";
         DeviceCompatProfile.RomFamily rf = DeviceCompatProfile.resolve(this).rom;
-        if ((rf == DeviceCompatProfile.RomFamily.ONE_UI || rf == DeviceCompatProfile.RomFamily.HYPEROS_MIUI
-            || rf == DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS)) {
+        if (rf == DeviceCompatProfile.RomFamily.ONE_UI
+            || rf == DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS) {
             romHint = tr(
                 "\n\nСовет для вашей прошивки: включите «Автозапуск» приложения в настройках батареи, чтобы система не выгружала его после перезагрузки.",
                 "\n\nTip for your ROM: enable 'Autostart' in battery settings so the system keeps the service alive after reboot."
@@ -2020,11 +1908,9 @@ public class MainActivity extends Activity {
         }
     }
 
-    private Runnable touchAreaReadoutRefresh;
-
     private void addTouchAreaSection(HomeUi.Sheet sheet) {
-        sheet.add(HomeUi.sectionLabel(this, tr("Область нажатия (режим «Область нажатия») · жёлтый пунктир",
-            "Touch area ('Touch area' mode) · yellow dashed outline")), 10);
+        sheet.add(HomeUi.sectionLabel(this, tr("Область нажатия · жёлтый пунктир",
+            "Touch area · yellow dashed outline")), 10);
         TextView info = HomeUi.text(this, "", 13, HomeUi.ACCENT, true);
         sheet.add(info, 2);
         LinearLayout row = HomeUi.hrow(this);
@@ -2054,8 +1940,8 @@ public class MainActivity extends Activity {
             sizeSlider.setProgress(a.size - TouchAreaSpec.MIN_SIZE);
             updating[0] = false;
             dragBtn.setText(touchAreaEditing
-                ? tr("✋ Коснитесь превью, чтобы поставить центр (вкл.)", "✋ Tap preview to place centre (on)")
-                : tr("✋ Переместить область касанием превью", "✋ Move area by tapping the preview"));
+                ? tr("✋ Коснитесь превью (вкл.)", "✋ Tap preview (on)")
+                : tr("✋ Переместить касанием превью", "✋ Move by tapping preview"));
         };
         touchAreaReadoutRefresh = refresh;
         refresh.run();
@@ -2076,12 +1962,6 @@ public class MainActivity extends Activity {
         resetBtn.setOnClickListener(v -> {
             saveTouchArea(posX, posY, TouchAreaSpec.defaultSize(iconSize));
             refresh.run();
-        });
-        sheet.dialog.setOnDismissListener(d -> {
-            touchAreaEditing = false;
-            touchAreaReadoutRefresh = null;
-            targetRing.invalidate();
-            refreshHomeSummaries();
         });
     }
 
@@ -2132,7 +2012,9 @@ public class MainActivity extends Activity {
         xy.addView(yMinus, new LinearLayout.LayoutParams(st, st));
         xy.addView(yVal, new LinearLayout.LayoutParams(0, -2, 1f));
         xy.addView(yPlus, new LinearLayout.LayoutParams(st, st));
-        addTouchAreaSection(sheet);
+        if (shouldShowTouchAreaOutline()) {
+            addTouchAreaSection(sheet);
+        }
         sheet.add(HomeUi.sectionLabel(this, tr("Положение · можно перетащить значок пальцем", "Position · you can also drag the icon")), 10);
         sheet.add(xy);
 
@@ -2221,6 +2103,9 @@ public class MainActivity extends Activity {
         sheet.add(footer, 12);
 
         sheet.dialog.setOnDismissListener(d -> {
+            touchAreaEditing = false;
+            touchAreaReadoutRefresh = null;
+            if (targetRing != null) targetRing.invalidate();
             savePrefs();
             positionRefresh = null;
             positionSheet = null;
@@ -2321,18 +2206,15 @@ public class MainActivity extends Activity {
             ult.setTextColor(u ? HomeUi.ON_ACCENT : HomeUi.TEXT);
             opt.setTextColor(!u ? HomeUi.ON_ACCENT : HomeUi.TEXT);
         };
-        final Runnable[] warnRef = new Runnable[1];
         ult.setOnClickListener(v -> {
             prefs.edit().putInt("scanner_type", TouchDetectorOverlayService.SCANNER_ULTRASONIC).apply();
             PrefsHelper.mirrorCriticalToDeviceProtected(this);
             paintScanner.run();
-            if (warnRef[0] != null) warnRef[0].run();
         });
         opt.setOnClickListener(v -> {
             prefs.edit().putInt("scanner_type", TouchDetectorOverlayService.SCANNER_OPTICAL).apply();
             PrefsHelper.mirrorCriticalToDeviceProtected(this);
             paintScanner.run();
-            if (warnRef[0] != null) warnRef[0].run();
         });
         paintScanner.run();
         LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
@@ -2341,77 +2223,49 @@ public class MainActivity extends Activity {
         scannerRow.addView(opt, new LinearLayout.LayoutParams(0, dp(46), 1f));
         sheet.add(scannerRow);
 
-        final TextView configWarnView = new TextView(this);
-        configWarnView.setTextColor(0xFFFFB74D);
-        configWarnView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        configWarnView.setPadding(dp(12), dp(8), dp(12), dp(8));
-        configWarnView.setBackground(HomeUi.ripple(this, 0x26FFB74D, 14, 0x66FFB74D, 1));
-        final Runnable paintConfigWarn = () -> {
-            DeviceCompatProfile p = DeviceCompatProfile.resolve(this);
-            boolean optical = prefs.getInt("scanner_type", p.defaultScannerType())
-                == TouchDetectorOverlayService.SCANNER_OPTICAL;
-            int dm = PrefsHelper.detectionMode(prefs);
-            java.util.List<String> ws = LockscreenDiagnosticsBuffer.buildConfigWarnings(
-                p.hyperOsFodHandling(), optical, dm, isRussianUi());
-            if (ws.isEmpty()) {
-                configWarnView.setVisibility(View.GONE);
-            } else {
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < ws.size(); i++) {
-                    if (i > 0) sb.append("\n");
-                    sb.append(ws.get(i));
-                }
-                configWarnView.setText(sb.toString());
-                configWarnView.setVisibility(View.VISIBLE);
-            }
-        };
-
-        sheet.add(HomeUi.sectionLabel(this, tr("Способ распознавания нажатия", "Press detection mode")), 10);
-        TextView detBtn = HomeUi.pillButton(this, "", false);
-        detBtn.setGravity(Gravity.CENTER_VERTICAL);
-        detBtn.setPadding(dp(16), dp(6), dp(16), dp(6));
-        Runnable paintDet = () -> {
-            detBtn.setText("🎯  " + DetectionMode.shortName(PrefsHelper.detectionMode(prefs), isRussianUi()) + "   ›");
-            paintConfigWarn.run();
-        };
-        warnRef[0] = paintConfigWarn;
-        paintDet.run();
-        detBtn.setOnClickListener(v -> showDetectionModePicker(paintDet));
-        sheet.add(detBtn, 4);
-        sheet.add(configWarnView, 6);
-
-        TextView heurBtn = HomeUi.pillButton(this, "", false);
-        heurBtn.setGravity(Gravity.CENTER_VERTICAL);
-        heurBtn.setPadding(dp(16), dp(6), dp(16), dp(6));
-        Runnable paintHeur = () -> heurBtn.setText(tr("🧪  Фильтр ложных касаний HyperOS: ", "🧪  HyperOS false-touch filter: ")
-            + (prefs.getBoolean(TouchDetectorOverlayService.PREF_HYPEROS_HEURISTICS, true) ? tr("ВКЛ", "ON") : tr("ВЫКЛ", "OFF")));
-        paintHeur.run();
-        heurBtn.setOnClickListener(v -> {
-            boolean next = !prefs.getBoolean(TouchDetectorOverlayService.PREF_HYPEROS_HEURISTICS, true);
-            prefs.edit().putBoolean(TouchDetectorOverlayService.PREF_HYPEROS_HEURISTICS, next).apply();
-            paintHeur.run();
-        });
-        sheet.add(heurBtn, 4);
+        sheet.add(HomeUi.sectionLabel(this, tr("Распознавание нажатия", "Touch detection")), 10);
+        LinearLayout detRow = HomeUi.hrow(this);
+        TextView detAuto = HomeUi.pillButton(this, "", false);
+        TextView detArea = HomeUi.pillButton(this, "", false);
+        TextView detDesc = HomeUi.text(this, "", 12, HomeUi.SUB, false);
         TextView areaBtn = HomeUi.pillButton(this, tr("🟨  Настроить область нажатия", "🟨  Configure touch area"), false);
+        Runnable paintDet = () -> {
+            int dm = PrefsHelper.detectionMode(prefs);
+            boolean isAuto = (dm == DetectionMode.AUTO);
+            detAuto.setText((isAuto ? "✓ " : "") + DetectionMode.shortName(DetectionMode.AUTO, isRussianUi()));
+            detArea.setText((!isAuto ? "✓ " : "") + DetectionMode.shortName(DetectionMode.TOUCH_AREA, isRussianUi()));
+            detAuto.setBackground(HomeUi.ripple(this, isAuto ? HomeUi.ACCENT : HomeUi.TILE, 22, HomeUi.TILE_STROKE, 1));
+            detArea.setBackground(HomeUi.ripple(this, !isAuto ? HomeUi.ACCENT : HomeUi.TILE, 22, HomeUi.TILE_STROKE, 1));
+            detAuto.setTextColor(isAuto ? HomeUi.ON_ACCENT : HomeUi.TEXT);
+            detArea.setTextColor(!isAuto ? HomeUi.ON_ACCENT : HomeUi.TEXT);
+            detDesc.setText(DetectionMode.description(dm, isRussianUi()));
+            areaBtn.setVisibility(isAuto ? View.GONE : View.VISIBLE);
+            if (targetRing != null) targetRing.invalidate();
+        };
+        detAuto.setOnClickListener(v -> {
+            prefs.edit().putInt(PrefsHelper.PREF_DETECTION_MODE, DetectionMode.AUTO).apply();
+            PrefsHelper.mirrorCriticalToDeviceProtected(this);
+            paintDet.run();
+        });
+        detArea.setOnClickListener(v -> {
+            prefs.edit().putInt(PrefsHelper.PREF_DETECTION_MODE, DetectionMode.TOUCH_AREA).apply();
+            PrefsHelper.mirrorCriticalToDeviceProtected(this);
+            paintDet.run();
+        });
         areaBtn.setOnClickListener(v -> {
             sheet.dialog.dismiss();
-            showPositionSheet();
             touchAreaEditing = true;
-            targetRing.invalidate();
+            showPositionSheet();
+            if (targetRing != null) targetRing.invalidate();
         });
-        sheet.add(areaBtn, 4);
-
-        sheet.add(HomeUi.sectionLabel(this, tr("Режим отрисовки (HyperOS)", "Render mode (HyperOS)")), 10);
-        TextView renderBtn = HomeUi.pillButton(this, "", false);
-        renderBtn.setGravity(Gravity.CENTER_VERTICAL);
-        renderBtn.setPadding(dp(16), dp(6), dp(16), dp(6));
-        Runnable paintRender = () -> renderBtn.setText("🪟  " + OverlayRenderMode.shortName(PrefsHelper.renderMode(prefs), isRussianUi()) + "   ›");
-        paintRender.run();
-        renderBtn.setOnClickListener(v -> showRenderModePicker(paintRender));
-        sheet.add(renderBtn, 4);
-
-        sheet.add(sheetAction(tr("📋  Диагностика (окна HyperOS)", "📋  Diagnostics (HyperOS windows)"),
-            this::showDiagnosticsDialog, sheet, true), 8);
+        paintDet.run();
+        LinearLayout.LayoutParams d1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        d1.rightMargin = dp(8);
+        detRow.addView(detAuto, d1);
+        detRow.addView(detArea, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        sheet.add(detRow);
+        sheet.add(detDesc, 6);
+        sheet.add(areaBtn, 6);
 
         sheet.add(sheetAction(tr("⌖  Автопозиция / Отцентровать", "⌖  Auto position / Re-center"),
             this::recenterToDefault, sheet, false), 10);

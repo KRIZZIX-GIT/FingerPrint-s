@@ -13,8 +13,12 @@ public class CompatAndWallpaperTest {
             36, "Google", "google", "BP4A", "google/shiba", "11.5", "", "", "", "", "", "", "", ""));
         assertEquals(DeviceCompatProfile.RomFamily.NOTHING_OS, DeviceCompatProfile.classify(
             35, "Nothing", "Nothing", "Pong", "Nothing/Pong", "", "3.0", "", "", "", "", "", "", ""));
-        assertEquals(DeviceCompatProfile.RomFamily.HYPEROS_MIUI, DeviceCompatProfile.classify(
+        // HyperOS/MIUI is no longer a supported ROM profile; it classifies as GENERIC and is flagged via isHyperOsMiui()
+        assertEquals(DeviceCompatProfile.RomFamily.GENERIC, DeviceCompatProfile.classify(
             35, "Xiaomi", "Redmi", "x", "x", "", "", "", "OS2.0", "", "", "", "", ""));
+        assertTrue(DeviceCompatProfile.isHyperOsMiui("", "OS2.0"));
+        assertTrue(DeviceCompatProfile.isHyperOsMiui("V816", ""));
+        assertFalse(DeviceCompatProfile.isHyperOsMiui("", ""));
         assertEquals(DeviceCompatProfile.RomFamily.OXYGEN_COLOR_OS, DeviceCompatProfile.classify(
             35, "OnePlus", "OnePlus", "x", "x", "", "", "", "", "V15", "", "", "", ""));
         assertEquals(DeviceCompatProfile.RomFamily.ONE_UI, DeviceCompatProfile.classify(
@@ -29,9 +33,9 @@ public class CompatAndWallpaperTest {
 
     @Test
     public void strictProfileAndKeywords() {
-        DeviceCompatProfile p = new DeviceCompatProfile(36, DeviceCompatProfile.RomFamily.HYPEROS_MIUI, "");
+        DeviceCompatProfile p = new DeviceCompatProfile(36, DeviceCompatProfile.RomFamily.NOTHING_OS, "");
         assertTrue(p.strictUdfpsTouchStealing());
-        assertTrue(p.matchesFingerprintKeyword("MiuiGxzwIconView"));
+        assertTrue(p.matchesFingerprintKeyword("nt_udfps_view"));
         assertFalse(new DeviceCompatProfile(33, DeviceCompatProfile.RomFamily.GENERIC, "").strictUdfpsTouchStealing());
         assertTrue(DeviceCompatProfile.indicatesActiveScan("Fingerprint scanning"));
         assertFalse(DeviceCompatProfile.indicatesActiveScan("Lock screen"));
@@ -168,9 +172,8 @@ public class CompatAndWallpaperTest {
         assertEquals(36, oneUi.sdkInt);
         assertTrue(oneUi.isManualOverride);
 
-        DeviceCompatProfile hyper = DeviceCompatProfile.resolve("hyperos_miui", auto);
-        assertEquals(DeviceCompatProfile.RomFamily.HYPEROS_MIUI, hyper.rom);
-        assertTrue(hyper.isManualOverride);
+        // Legacy saved "hyperos_miui" override gracefully falls back to auto-detected profile
+        assertSame(auto, DeviceCompatProfile.resolve("hyperos_miui", auto));
 
         DeviceCompatProfile nothing = DeviceCompatProfile.resolve("NOTHING_OS", auto);
         assertEquals(DeviceCompatProfile.RomFamily.NOTHING_OS, nothing.rom);
@@ -184,7 +187,7 @@ public class CompatAndWallpaperTest {
         assertEquals(DeviceCompatProfile.RomFamily.GENERIC, generic.rom);
         assertTrue(generic.matchesFingerprintKeyword("onscreenfingerprint"));
         assertTrue(generic.matchesFingerprintKeyword("sec_biometric"));
-        assertTrue(generic.matchesFingerprintKeyword("gxzw"));
+        assertTrue(generic.matchesFingerprintKeyword("fod"));
     }
 
     @Test

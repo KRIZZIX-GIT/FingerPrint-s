@@ -464,8 +464,6 @@ public class LiquidDropView extends View {
     private String customSymbol = "👻";
     private Drawable customDrawable;
     private boolean hideIdleIconDuringTouch = false;
-    private boolean aroundStockFod = false;
-    private final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private boolean isPreviewMode = false;
 
     private float idleRevealAlpha = 1f;
@@ -527,39 +525,7 @@ private boolean animActive = false;
     public static final float OVERLAP_FADE_MS = 150f;
     private final long[] instanceFadeNs = new long[AnimationInstances.MAX_INSTANCES];
 
-    private long frameCounter = 0L;
-    private long externalFrameTimeNs = -1L;
-
     public int activeInstanceCount() { return instanceCount; }
-    public long getFrameCount() { return frameCounter; }
-    public void setExternalFrameTimeNs(long frameTimeNanos) { this.externalFrameTimeNs = frameTimeNanos; }
-
-    public long estimateMaxDurationMs() {
-        long scaled = Math.round(baseDurationMs() / Math.max(0.25f, animSpeedMultiplier));
-        long hold = Math.max(0L, tailDelayMs);
-        return scaled + hold;
-    }
-
-    public long[] exportRunningInstanceStarts() {
-        if (!animActive || instanceCount <= 0) return new long[0];
-        long[] copy = new long[instanceCount];
-        System.arraycopy(instanceStarts, 0, copy, 0, instanceCount);
-        return copy;
-    }
-
-    public void importRunningInstanceStarts(long[] starts, Runnable onEnd) {
-        if (starts == null || starts.length == 0) return;
-        cancelRevealAnimation();
-        instanceCount = 0;
-        for (int i = 0; i < starts.length && i < AnimationInstances.MAX_INSTANCES; i++) {
-            addInstance(starts[i]);
-        }
-        animActive = instanceCount > 0;
-        onAnimEnd = onEnd;
-        hideIdleIconDuringTouch = true;
-        idleRevealAlpha = 0f;
-        invalidate();
-    }
 
     private void addInstance(long startNs) {
         if (instanceCount == AnimationInstances.MAX_INSTANCES) {
@@ -875,13 +841,9 @@ private boolean animActive = false;
                 d.setCallback(new Drawable.Callback() {
                     @Override public void invalidateDrawable(Drawable who) { invalidate(); }
                     @Override public void scheduleDrawable(Drawable who, Runnable what, long when) {
-                        long delay = Math.max(0L, when - android.os.SystemClock.uptimeMillis());
-                        if (isAttachedToWindow()) postDelayed(what, delay); else mainHandler.postDelayed(what, delay);
+                        postDelayed(what, Math.max(0L, when - android.os.SystemClock.uptimeMillis()));
                     }
-                    @Override public void unscheduleDrawable(Drawable who, Runnable what) {
-                        removeCallbacks(what);
-                        mainHandler.removeCallbacks(what);
-                    }
+                    @Override public void unscheduleDrawable(Drawable who, Runnable what) { removeCallbacks(what); }
                 });
                 if (d instanceof AnimatedImageDrawable) {
                     ((AnimatedImageDrawable) d).start();
@@ -892,15 +854,6 @@ private boolean animActive = false;
         }
         invalidate();
         return loaded;
-    }
-
-    public void setAroundStockFod(boolean enabled) {
-        this.aroundStockFod = enabled;
-        invalidate();
-    }
-
-    public boolean isAnimatedCustomIcon() {
-        return customDrawable instanceof AnimatedImageDrawable;
     }
 
     @Override
@@ -993,7 +946,7 @@ private boolean animActive = false;
         addInstance(startNs);
         if (onEnd != null || instanceCount == 1) onAnimEnd = onEnd;
 
-        if (!isPreviewMode && iconType != ICON_NONE && isAttachedToWindow()) {
+        if (!isPreviewMode && iconType != ICON_NONE) {
             popAnimator = ValueAnimator.ofFloat(1f, 1.32f);
             popAnimator.setDuration(Math.max(60L, Math.round(220L / animSpeedMultiplier)));
             popAnimator.setInterpolator(new DecelerateInterpolator());
@@ -1048,30 +1001,14 @@ private boolean animActive = false;
 
         ensureDummyBackground();
 
-        frameCounter++;
         float baseDurationMs = baseDurationMs();
-        long nowNs = (externalFrameTimeNs > 0L) ? externalFrameTimeNs : System.nanoTime();
+        long nowNs = System.nanoTime();
         if (instanceCount == 0) addInstance(animStartNs > 0L ? animStartNs : nowNs);
-
-        // When driven off-window (DisplayOverlaySurface), advance icon pop-fade deterministically from frame time.
-        if (!isAttachedToWindow() && !isPreviewMode && iconType != ICON_NONE && !hideIdleIconDuringTouch) {
-            long newestStart = instanceStarts[instanceCount - 1];
-            float popDurMs = Math.max(60f, 220f / Math.max(0.25f, animSpeedMultiplier));
-            float popElapsed = Math.max(0f, (nowNs - newestStart) / 1_000_000f);
-            float t = Math.min(1f, popElapsed / popDurMs);
-            float decel = 1f - (1f - t) * (1f - t);
-            touchPopScale = 1f + 0.32f * decel;
-            idleRevealAlpha = Math.max(0f, 1f - t);
-            if (t >= 1f) {
-                hideIdleIconDuringTouch = true;
-                idleRevealAlpha = 0f;
-            }
-        }
 
         // Drop finished instances (keep order, oldest first).
         int alive = 0;
         for (int i = 0; i < instanceCount; i++) {
-            float elapsedMs = Math.max(0f, (nowNs - instanceStarts[i]) / 1_000_000f);
+            float elapsedMs = (nowNs - instanceStarts[i]) / 1_000_000f;
             AnimationTiming.computeFrame(elapsedMs, baseDurationMs, animSpeedMultiplier,
                 tailMode, tailDelayMs, instanceFrame);
             if (!instanceFrame.finished && overlapFade(i, nowNs) > 0f) {
@@ -1088,7 +1025,7 @@ private boolean animActive = false;
             if (onAnimEnd != null) {
                 Runnable cb = onAnimEnd;
                 onAnimEnd = null;
-                if (isAttachedToWindow()) post(cb); else mainHandler.post(cb);
+                post(cb);
             }
             invalidate();
             return;
@@ -1098,7 +1035,7 @@ private boolean animActive = false;
 
         boolean newEffect = AnimationCatalog.isNewEffect(animMode);
         for (int i = 0; i < instanceCount; i++) {
-            float elapsedMs = Math.max(0f, (nowNs - instanceStarts[i]) / 1_000_000f);
+            float elapsedMs = (nowNs - instanceStarts[i]) / 1_000_000f;
             AnimationTiming.computeFrame(elapsedMs, baseDurationMs, animSpeedMultiplier,
                 tailMode, tailDelayMs, instanceFrame);
             float progress = instanceFrame.progress;
@@ -1108,11 +1045,6 @@ private boolean animActive = false;
             if (frameAlpha < 0.999f) {
                 fadeLayer = canvas.saveLayerAlpha(0f, 0f, (float) w, (float) h, Math.round(frameAlpha * 255f));
             }
-            int scaleSave = -1;
-            if (aroundStockFod) {
-                scaleSave = canvas.save();
-                canvas.scale(1.22f, 1.22f, centerX, centerY);
-            }
             if (newEffect) {
                 drawExtra(canvas, w, h, progress);
             } else {
@@ -1121,14 +1053,11 @@ private boolean animActive = false;
             if (animMode == MODE_EMOJI) {
                 drawEmojiBurstParticles(canvas, progress);
             }
-            if (scaleSave >= 0) canvas.restoreToCount(scaleSave);
             if (fadeLayer >= 0) canvas.restoreToCount(fadeLayer);
         }
 
         // Рисуем кастомный значок/GIF поверх волны с плавным pop-fade, чтобы он не перекрывался шейдером
-        if (!aroundStockFod) {
-            drawCustomIcon(canvas);
-        }
+        drawCustomIcon(canvas);
 
         postInvalidateOnAnimation();
     }

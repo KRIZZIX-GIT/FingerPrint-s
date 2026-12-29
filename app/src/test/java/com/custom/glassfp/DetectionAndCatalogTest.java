@@ -2,15 +2,16 @@ package com.custom.glassfp;
 
 import org.junit.Test;
 
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
 import static org.junit.Assert.*;
 
 /**
- * Unit tests for per-mode ExtraAnimationShader splitting (catalog crash fix),
- * DetectionMode policies, scanner-zone FOD geometry, and OpticalHbmDetector.
+ * Unit tests for:
+ *  - per-mode ExtraAnimationShader splitting (catalog crash fix),
+ *  - 2-option DetectionMode choice ("Автоматически" / "Область нажатия"),
+ *  - TouchAreaSpec geometry and mount conditions.
  */
 public class DetectionAndCatalogTest {
 
@@ -25,159 +26,111 @@ public class DetectionAndCatalogTest {
         for (int m = 11; m <= 99; m++) {
             String src = ExtraAnimationShader.sourceForMode(m);
             assertNotNull("mode " + m, src);
-            assertTrue("mode " + m + " should be compact (< 8KB), was " + src.length(), src.length() < 8192);
-            assertTrue("mode " + m + " must have main()", src.contains("half4 main(float2 fragCoord)"));
-            assertTrue("mode " + m + " must contain its branch", src.contains(" if (m == " + m + ") {\n"));
-            assertTrue("mode " + m + " must have footer", src.contains("return half4(o * env);"));
-
-            // Ensure no other mode leaked in
-            int other = (m == 11) ? 12 : 11;
-            assertFalse("mode " + m + " must not contain mode " + other,
-                src.contains(" if (m == " + other + ") {\n"));
-
-            // Balanced braces check
-            int depth = 0;
-            for (int i = 0; i < src.length(); i++) {
-                char c = src.charAt(i);
-                if (c == '{') depth++;
-                else if (c == '}') depth--;
-                assertTrue("negative brace depth in mode " + m, depth >= 0);
-            }
-            assertEquals("unbalanced braces in mode " + m, 0, depth);
+            assertTrue("mode " + m + " should be much smaller than monolithic (" + src.length() + ")",
+                src.length() < 6_000);
+            assertTrue("mode " + m + " must declare half4 main", src.contains("half4 main(float2 fragCoord)"));
+            assertTrue("mode " + m + " must contain preamble uniforms", src.contains("uniform float uProgress;"));
+            assertTrue("mode " + m + " must contain shared helpers", src.contains("float hash21("));
+            assertTrue("mode " + m + " must end with closing brace", src.trim().endsWith("}"));
+            assertBalancedBraces("mode " + m, src);
         }
     }
 
-    // ---------------------------------------------------------------- DetectionMode policies
+    @Test
+    public void extraShader_outOfRangeModeFallsBackToFullSource() {
+        assertEquals(ExtraAnimationShader.SOURCE, ExtraAnimationShader.sourceForMode(0));
+        assertEquals(ExtraAnimationShader.SOURCE, ExtraAnimationShader.sourceForMode(10));
+        assertEquals(ExtraAnimationShader.SOURCE, ExtraAnimationShader.sourceForMode(100));
+        assertEquals(ExtraAnimationShader.SOURCE, ExtraAnimationShader.sourceForMode(-5));
+    }
 
     @Test
-    public void detectionMode_policiesAndNormalization() {
+    public void extraShader_eachModeProducesDistinctBody() {
+        Set<String> unique = new HashSet<>();
+        for (int m = 11; m <= 99; m++) {
+            unique.add(ExtraAnimationShader.sourceForMode(m));
+        }
+        assertEquals("Every extra mode should have a distinct per-mode shader", 89, unique.size());
+    }
+
+    private static void assertBalancedBraces(String label, String src) {
+        int depth = 0;
+        for (int i = 0; i < src.length(); i++) {
+            char c = src.charAt(i);
+            if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                assertTrue(label + " negative brace depth at " + i, depth >= 0);
+            }
+        }
+        assertEquals(label + " unbalanced braces", 0, depth);
+    }
+
+    // ---------------------------------------------------------------- DetectionMode (2 options)
+
+    @Test
+    public void detectionMode_twoOptionsAndNormalization() {
+        assertEquals(2, DetectionMode.ALL_MODES.length);
+        assertEquals(DetectionMode.AUTO, DetectionMode.ALL_MODES[0]);
+        assertEquals(DetectionMode.TOUCH_AREA, DetectionMode.ALL_MODES[1]);
+
+        assertEquals(DetectionMode.AUTO, DetectionMode.normalize(DetectionMode.AUTO));
+        assertEquals(DetectionMode.TOUCH_AREA, DetectionMode.normalize(DetectionMode.TOUCH_AREA));
+        // Legacy v2.9.4 value (4) upgrades cleanly to TOUCH_AREA
+        assertEquals(DetectionMode.TOUCH_AREA, DetectionMode.normalize(4));
+        // Removed modes (2, 3) and invalid values fall back to AUTO
+        assertEquals(DetectionMode.AUTO, DetectionMode.normalize(2));
+        assertEquals(DetectionMode.AUTO, DetectionMode.normalize(3));
         assertEquals(DetectionMode.AUTO, DetectionMode.normalize(-1));
         assertEquals(DetectionMode.AUTO, DetectionMode.normalize(99));
 
-        // Obfuscated (0,0) outside-touch handling
-        assertFalse(DetectionMode.acceptObfuscatedOutsideTouch(DetectionMode.AUTO, true));
-        assertTrue(DetectionMode.acceptObfuscatedOutsideTouch(DetectionMode.AUTO, false));
-        assertFalse(DetectionMode.acceptObfuscatedOutsideTouch(DetectionMode.TOUCH_STRICT, false));
-        assertTrue(DetectionMode.acceptObfuscatedOutsideTouch(DetectionMode.TOUCH_ANY, true));
-        assertFalse(DetectionMode.acceptObfuscatedOutsideTouch(DetectionMode.FOD_HBM, true));
-        assertFalse(DetectionMode.acceptObfuscatedOutsideTouch(DetectionMode.UNLOCK_ONLY, false));
+        assertTrue(DetectionMode.usesWatcher(DetectionMode.AUTO));
+        assertFalse(DetectionMode.usesTouchArea(DetectionMode.AUTO));
+        assertTrue(DetectionMode.usesTouchArea(DetectionMode.TOUCH_AREA));
+        assertFalse(DetectionMode.usesWatcher(DetectionMode.TOUCH_AREA));
+    }
 
-        // Exact touch + FOD + A11y disabled only in UNLOCK_ONLY
-        assertFalse(DetectionMode.acceptExactOutsideTouch(DetectionMode.UNLOCK_ONLY));
-        assertFalse(DetectionMode.enableFodWindowDetection(DetectionMode.UNLOCK_ONLY));
-        assertFalse(DetectionMode.enableA11yScannerSignals(DetectionMode.UNLOCK_ONLY));
-        assertTrue(DetectionMode.enableFodWindowDetection(DetectionMode.AUTO));
-        assertTrue(DetectionMode.enableFodWindowDetection(DetectionMode.FOD_HBM));
+    @Test
+    public void detectionMode_labelsAndDescriptions() {
+        assertEquals("Автоматически", DetectionMode.shortName(DetectionMode.AUTO, true));
+        assertEquals("Область нажатия", DetectionMode.shortName(DetectionMode.TOUCH_AREA, true));
+        assertEquals("Automatic", DetectionMode.shortName(DetectionMode.AUTO, false));
+        assertEquals("Touch area", DetectionMode.shortName(DetectionMode.TOUCH_AREA, false));
 
-        // Optical HBM
-        assertTrue(DetectionMode.enableOpticalHbmDetection(DetectionMode.AUTO, true));
-        assertFalse(DetectionMode.enableOpticalHbmDetection(DetectionMode.AUTO, false));
-        assertTrue(DetectionMode.enableOpticalHbmDetection(DetectionMode.FOD_HBM, false));
-        assertTrue(DetectionMode.isAggressiveHbm(DetectionMode.FOD_HBM));
-        assertFalse(DetectionMode.isAggressiveHbm(DetectionMode.AUTO));
-
-        // Titles and descriptions present in RU and EN
-        for (int i = 0; i < DetectionMode.COUNT; i++) {
-            assertFalse(DetectionMode.shortName(i, true).isEmpty());
-            assertFalse(DetectionMode.shortName(i, false).isEmpty());
-            assertFalse(DetectionMode.description(i, true).isEmpty());
-            assertFalse(DetectionMode.description(i, false).isEmpty());
+        String ruAreaDesc = DetectionMode.description(DetectionMode.TOUCH_AREA, true);
+        assertTrue("Russian touch-area description must warn about intercepting touches",
+            ruAreaDesc.contains("перехватывает касания"));
+        for (int m : DetectionMode.ALL_MODES) {
+            assertFalse(DetectionMode.title(m, true).isEmpty());
+            assertFalse(DetectionMode.title(m, false).isEmpty());
+            assertFalse(DetectionMode.description(m, true).isEmpty());
+            assertFalse(DetectionMode.description(m, false).isEmpty());
         }
     }
 
-    @Test
-    public void outsideTouch_respectsDetectionMode() {
-        // HyperOS + TOUCH_ANY accepts obfuscated (0,0)
-        assertTrue(TouchDetectorOverlayService.outsideTouchCountsAsScanner(0f, 0f, false, true, DetectionMode.TOUCH_ANY));
-        // HyperOS + AUTO ignores obfuscated (0,0)
-        assertFalse(TouchDetectorOverlayService.outsideTouchCountsAsScanner(0f, 0f, false, true, DetectionMode.AUTO));
-        // Non-HyperOS + TOUCH_STRICT ignores obfuscated (0,0)
-        assertFalse(TouchDetectorOverlayService.outsideTouchCountsAsScanner(0f, 0f, false, false, DetectionMode.TOUCH_STRICT));
-        // UNLOCK_ONLY ignores even exact scanner-zone touch
-        assertFalse(TouchDetectorOverlayService.outsideTouchCountsAsScanner(540f, 1900f, true, false, DetectionMode.UNLOCK_ONLY));
-        // FOD_HBM still accepts exact scanner-zone touch if ROM provides real coords
-        assertTrue(TouchDetectorOverlayService.outsideTouchCountsAsScanner(540f, 1900f, true, true, DetectionMode.FOD_HBM));
-    }
-
-    // ---------------------------------------------------------------- FodWindowMatcher geometry & hints
+    // ---------------------------------------------------------------- TouchAreaSpec
 
     @Test
-    public void fodMatcher_scannerZoneGeometryAndExclusions() {
-        // 240x240 unnamed HBM highlight circle centered on low optical scanner (540, 2000) on 1080x2400
-        assertTrue(FodWindowMatcher.overlapsScannerZone(420, 1880, 660, 2120, 540, 2000, 90f, 1080, 2400));
-        // Full-screen lockscreen / shade window must NOT match
-        assertFalse(FodWindowMatcher.overlapsScannerZone(0, 0, 1080, 2400, 540, 2000, 90f, 1080, 2400));
-        // Status bar strip must NOT match
-        assertFalse(FodWindowMatcher.overlapsScannerZone(0, 0, 1080, 100, 540, 2000, 90f, 1080, 2400));
-        // Unrelated widget at top-left must NOT match
-        assertFalse(FodWindowMatcher.overlapsScannerZone(40, 400, 300, 600, 540, 2000, 90f, 1080, 2400));
+    public void touchAreaSpec_boundsClampAndMountRules() {
+        TouchAreaSpec a = new TouchAreaSpec(540, 2138, 340);
+        assertEquals(370, a.left());
+        assertEquals(1968, a.top());
+        assertTrue(a.contains(540, 2138));
+        assertTrue(a.contains(370, 1968));
+        assertFalse(a.contains(369, 2138));
+        assertFalse(a.contains(540, 2400));
 
-        assertTrue(FodWindowMatcher.isExcludedOverlayTitle("VolumeDialog"));
-        assertTrue(FodWindowMatcher.isExcludedOverlayTitle("StatusBar"));
-        assertFalse(FodWindowMatcher.isExcludedOverlayTitle(null));
-        assertFalse(FodWindowMatcher.isExcludedOverlayTitle("SurfaceView"));
+        assertEquals(TouchAreaSpec.MIN_SIZE, TouchAreaSpec.clampSize(10));
+        assertEquals(TouchAreaSpec.MAX_SIZE, TouchAreaSpec.clampSize(9999));
+        assertEquals(351, TouchAreaSpec.defaultSize(260));
+        assertEquals(300, TouchAreaSpec.defaultSize(100));
 
-        assertTrue(FodWindowMatcher.isActiveScanHint("Keep finger on sensor"));
-        assertTrue(FodWindowMatcher.isActiveScanHint("Удерживайте палец на сканере"));
-        assertFalse(FodWindowMatcher.isActiveScanHint("12:45"));
-
-        assertTrue(FodWindowMatcher.isNoisyLockscreenNode("com.android.systemui:id/clock_view", "TextView", "12:45"));
-        assertFalse(FodWindowMatcher.isNoisyLockscreenNode("com.android.systemui:id/lock_icon", "ImageView", ""));
-    }
-
-    @Test
-    public void fodTracker_triggersOnNewScannerZoneOverlayAndBoundsExpansion() {
-        FodTouchTracker tracker = new FodTouchTracker();
-        tracker.onScreenOn();
-
-        Set<String> empty = Collections.emptySet();
-        // Baseline: idle 160x160 overlay over scanner
-        Set<String> idleOvl = new HashSet<>(Collections.singletonList("overlay@160x160"));
-        assertEquals(FodTouchTracker.Signal.NONE, tracker.onSnapshot(empty, empty, idleOvl, 1000L, false));
-
-        // Finger lands: overlay expands to 360x360 (or new unnamed HBM window appears)
-        Set<String> activeOvl = new HashSet<>(Collections.singletonList("overlay@360x360"));
-        assertEquals(FodTouchTracker.Signal.SCANNER_OVERLAY_APPEARED,
-            tracker.onSnapshot(empty, empty, activeOvl, 1200L, false));
-        assertTrue(tracker.isActive());
-
-        // TriggerGate ensures subsequent unlock continues the running instance rather than starting a 2nd
-        TriggerGate gate = new TriggerGate();
-        assertTrue(gate.onSignal("fod-window", 1200L));
-        assertFalse(gate.onUnlockTransition("unlock-transition", 1350L, true));
-        assertEquals(1, gate.startCount());
-    }
-
-    // ---------------------------------------------------------------- OpticalHbmDetector
-
-    @Test
-    public void opticalHbm_detectsBrightnessAndDisplayJumpsAfterSettle() {
-        OpticalHbmDetector det = new OpticalHbmDetector();
-        det.onScreenOn(1000L);
-
-        // During wake settle (< 500ms): baseline learned, never triggers
-        assertFalse(det.onBrightnessChanged(80, 1100L, false));
-        assertFalse(det.onBrightnessChanged(240, 1300L, false));
-
-        // Reset and establish calm baseline
-        det.onScreenOn(2000L);
-        assertFalse(det.onBrightnessChanged(90, 2100L, false));
-        // Minor change after settle does not trigger in AUTO
-        assertFalse(det.onBrightnessChanged(102, 2700L, false));
-        // Sharp HBM jump triggers
-        assertTrue(det.onBrightnessChanged(245, 2900L, false));
-        // Cooldown prevents duplicate
-        assertFalse(det.onBrightnessChanged(255, 3100L, false));
-
-        // Refresh-rate switch triggers only in aggressive FOD_HBM mode
-        det.onScreenOn(5000L);
-        assertFalse(det.onDisplayChanged(120f, 1.0f, 5100L, false));
-        assertFalse(det.onDisplayChanged(60f, 1.0f, 5700L, false)); // AUTO ignores RR drop
-        assertTrue(det.onDisplayChanged(120f, 1.0f, 6500L, true));  // FOD_HBM catches RR switch
-
-        // API 34+ HDR/SDR boost triggers even in AUTO
-        det.onScreenOn(8000L);
-        assertFalse(det.onDisplayChanged(60f, 1.0f, 8100L, false));
-        assertTrue(det.onDisplayChanged(60f, 1.8f, 8700L, false));
+        assertTrue(TouchAreaSpec.shouldMount(DetectionMode.TOUCH_AREA, true, true, false, false, false));
+        assertFalse(TouchAreaSpec.shouldMount(DetectionMode.AUTO, true, true, false, false, false));
+        assertFalse(TouchAreaSpec.shouldMount(DetectionMode.TOUCH_AREA, false, true, false, false, false));
+        assertFalse(TouchAreaSpec.shouldMount(DetectionMode.TOUCH_AREA, true, false, false, false, false));
+        assertFalse(TouchAreaSpec.shouldMount(DetectionMode.TOUCH_AREA, true, true, true, false, false));
+        assertFalse(TouchAreaSpec.shouldMount(DetectionMode.TOUCH_AREA, true, true, false, true, false));
+        assertFalse(TouchAreaSpec.shouldMount(DetectionMode.TOUCH_AREA, true, true, false, false, true));
     }
 }

@@ -36,13 +36,11 @@ public final class UnlockSourceTracker {
     /** Bouncer (PIN/password/pattern) became visible. */
     public void onBouncerShown(long now) {
         passwordSignalMs = now;
-        bouncerSeenInSession = true;
     }
 
     /** Keypad / password field / pattern input event. */
     public void onCredentialInput(long now) {
         passwordSignalMs = now;
-        credentialInSession = true;
     }
 
     /** Forget everything (new lock session). */
@@ -51,8 +49,6 @@ public final class UnlockSourceTracker {
         lastSuccessMs = -1L;
         lastFailureMs = -1L;
         passwordSignalMs = -1L;
-        bouncerSeenInSession = false;
-        credentialInSession = false;
     }
 
     private static boolean recent(long eventMs, long now, long window) {
@@ -96,39 +92,6 @@ public final class UnlockSourceTracker {
     public boolean isPasswordUnlockIndicated() {
         return passwordAfterTouch();
     }
-
-    /**
-     * HyperOS safety net: the keyguard went away without any scanner signal reaching us.
-     * Treat it as a biometric unlock only when the device is secure (not swipe-only), the
-     * PIN/password/pattern bouncer was never shown and no credential key was pressed during this
-     * lock session, and no failed fingerprint attempt was reported after the last touch.
-     * Face unlock also satisfies this, which is acceptable.
-     */
-    public boolean isBiometricUnlockFallbackNonRoot(boolean deviceSecure, boolean bouncerShownNow) {
-        if (!deviceSecure) return false;
-        if (bouncerShownNow || bouncerSeenInSession) return false;
-        if (credentialInSession) return false;
-        if (passwordSignalMs >= 0L) return false;
-        if (lastFailureMs >= 0L && lastFailureMs >= lastTouchMs) return false;
-        return true;
-    }
-
-    public String fallbackDebug() {
-        return "bouncerSeen=" + bouncerSeenInSession + " credential=" + credentialInSession
-            + " passwordSignal=" + passwordSignalMs + " failure=" + lastFailureMs + " touch=" + lastTouchMs;
-    }
-
-    /** Start of a lock session (screen off / keyguard shown again). */
-    public void onLockSessionStart() {
-        bouncerSeenInSession = false;
-        credentialInSession = false;
-        passwordSignalMs = -1L;
-        lastFailureMs = -1L;
-        lastTouchMs = -1L;
-    }
-
-    private boolean bouncerSeenInSession = false;
-    private boolean credentialInSession = false;
 
     public long lastTouchMs() { return lastTouchMs; }
     public long lastSuccessMs() { return lastSuccessMs; }

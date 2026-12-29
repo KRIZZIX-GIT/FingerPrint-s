@@ -26,7 +26,6 @@ public final class DeviceCompatProfile {
         PIXEL_AOSP,
         EVOLUTION_X,
         NOTHING_OS,
-        HYPEROS_MIUI,
         OXYGEN_COLOR_OS,
         LINEAGE_CUSTOM,
         GENERIC
@@ -36,18 +35,24 @@ public final class DeviceCompatProfile {
     public final RomFamily rom;
     public final String detail;
     public final boolean isManualOverride;
+    public final boolean unsupportedHyperOsMiui;
 
     private static volatile DeviceCompatProfile cachedAuto;
 
     DeviceCompatProfile(int sdkInt, RomFamily rom, String detail) {
-        this(sdkInt, rom, detail, false);
+        this(sdkInt, rom, detail, false, false);
     }
 
     DeviceCompatProfile(int sdkInt, RomFamily rom, String detail, boolean isManualOverride) {
+        this(sdkInt, rom, detail, isManualOverride, false);
+    }
+
+    DeviceCompatProfile(int sdkInt, RomFamily rom, String detail, boolean isManualOverride, boolean unsupportedHyperOsMiui) {
         this.sdkInt = sdkInt;
         this.rom = rom;
         this.detail = detail;
         this.isManualOverride = isManualOverride;
+        this.unsupportedHyperOsMiui = unsupportedHyperOsMiui;
     }
 
     /** Returns cached auto-detected profile (no manual override). */
@@ -85,9 +90,19 @@ public final class DeviceCompatProfile {
             + " oneui=" + oneui + " sep=" + sep;
         RomFamily rom = classify(Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.BRAND, Build.DISPLAY,
             Build.FINGERPRINT, evo, nothing, miui, hyper, oplus, lineage, crdroid, pixelos, oneui, sep);
-        DeviceCompatProfile p = new DeviceCompatProfile(Build.VERSION.SDK_INT, rom, detail, false);
+        boolean isHyper = isHyperOsMiui(miui, hyper);
+        DeviceCompatProfile p = new DeviceCompatProfile(Build.VERSION.SDK_INT, rom, detail, false, isHyper);
         cachedAuto = p;
         return p;
+    }
+
+    /** Pure check for unsupported Xiaomi HyperOS / MIUI firmware via system properties. */
+    public static boolean isHyperOsMiui(String miuiProp, String hyperProp) {
+        return !nz(miuiProp).isEmpty() || !nz(hyperProp).isEmpty();
+    }
+
+    public boolean isUnsupportedHyperOsMiui() {
+        return unsupportedHyperOsMiui;
     }
 
     /** Resolves active profile respecting user's `rom_override` preference (Direct-Boot safe). */
@@ -111,7 +126,8 @@ public final class DeviceCompatProfile {
         }
         try {
             RomFamily parsed = RomFamily.valueOf(trimmed);
-            return new DeviceCompatProfile(autoDetected.sdkInt, parsed, autoDetected.detail, true);
+            return new DeviceCompatProfile(autoDetected.sdkInt, parsed, autoDetected.detail, true,
+                autoDetected.unsupportedHyperOsMiui);
         } catch (IllegalArgumentException ignored) {
             return autoDetected;
         }
@@ -141,8 +157,6 @@ public final class DeviceCompatProfile {
         if (!nz(oneui).isEmpty() || !nz(sep).isEmpty()
             || nz(manufacturer).toLowerCase(Locale.ROOT).contains("samsung")
             || nz(brand).toLowerCase(Locale.ROOT).contains("samsung")) return RomFamily.ONE_UI;
-        if (!nz(miui).isEmpty() || !nz(hyper).isEmpty()
-            || nz(manufacturer).toLowerCase(Locale.ROOT).matches(".*(xiaomi|redmi|poco).*")) return RomFamily.HYPEROS_MIUI;
         if (!nz(oplus).isEmpty()
             || nz(manufacturer).toLowerCase(Locale.ROOT).matches(".*(oppo|oneplus|realme).*")) return RomFamily.OXYGEN_COLOR_OS;
         if (!nz(lineage).isEmpty() || !nz(crdroid).isEmpty() || !nz(pixelos).isEmpty()
@@ -171,17 +185,8 @@ public final class DeviceCompatProfile {
     public boolean strictUdfpsTouchStealing() {
         return sdkInt >= 34
             || rom == RomFamily.ONE_UI
-            || rom == RomFamily.HYPEROS_MIUI
             || rom == RomFamily.OXYGEN_COLOR_OS
             || rom == RomFamily.NOTHING_OS;
-    }
-
-    /**
-     * HyperOS / MIUI: the 1x1 outside-touch watcher cannot see touches on the FOD window and
-     * ACTION_OUTSIDE coordinates are zeroed for SystemUI touches, so special handling applies.
-     */
-    public boolean hyperOsFodHandling() {
-        return rom == RomFamily.HYPEROS_MIUI;
     }
 
     /** Smart default scanner type when the user has not explicitly chosen one yet. */
@@ -193,7 +198,6 @@ public final class DeviceCompatProfile {
             case EVOLUTION_X:
             case NOTHING_OS:
             case OXYGEN_COLOR_OS:
-            case HYPEROS_MIUI:
                 return TouchDetectorOverlayService.SCANNER_OPTICAL;
             default:
                 return TouchDetectorOverlayService.SCANNER_ULTRASONIC;
@@ -205,9 +209,6 @@ public final class DeviceCompatProfile {
         List<String> k = new ArrayList<>(Arrays.asList(
             "fingerprint", "udfps", "отпечат", "biometric", "biometrics"));
         switch (rom) {
-            case HYPEROS_MIUI:
-                k.addAll(Arrays.asList("gxzw", "miui_fod", "miui_keyguard", "fp_icon", "fod"));
-                break;
             case NOTHING_OS:
                 k.addAll(Arrays.asList("nt_udfps", "nothing_udfps", "nothing", "fod"));
                 break;
@@ -220,11 +221,11 @@ public final class DeviceCompatProfile {
             case EVOLUTION_X:
             case PIXEL_AOSP:
             case LINEAGE_CUSTOM:
-                k.addAll(Arrays.asList("gxzw", "fod"));
+                k.addAll(Arrays.asList("fod"));
                 break;
             case GENERIC:
             default:
-                k.addAll(Arrays.asList("gxzw", "fod", "onscreenfingerprint", "sec_biometric"));
+                k.addAll(Arrays.asList("fod", "onscreenfingerprint", "sec_biometric"));
                 break;
         }
         return k;
@@ -254,7 +255,6 @@ public final class DeviceCompatProfile {
             case PIXEL_AOSP: return "Google Pixel / Stock AOSP";
             case EVOLUTION_X: return "Evolution X";
             case NOTHING_OS: return "Nothing OS";
-            case HYPEROS_MIUI: return "Xiaomi HyperOS / MIUI";
             case OXYGEN_COLOR_OS: return "OxygenOS / ColorOS / Realme UI";
             case LINEAGE_CUSTOM: return "LineageOS / crDroid / Custom AOSP";
             case GENERIC:
@@ -269,12 +269,11 @@ public final class DeviceCompatProfile {
             case PIXEL_AOSP: return "Pixel / AOSP";
             case EVOLUTION_X: return "Evolution X";
             case NOTHING_OS: return "Nothing OS";
-            case HYPEROS_MIUI: return "HyperOS / MIUI";
             case OXYGEN_COLOR_OS: return "Oxygen / ColorOS";
             case LINEAGE_CUSTOM: return "Lineage / Custom";
             case GENERIC:
             default:
-                return isRu ? "Generic" : "Generic";
+                return "Generic";
         }
     }
 
@@ -299,6 +298,7 @@ public final class DeviceCompatProfile {
     public String describe() {
         return "Android SDK " + sdkInt + " (" + Build.VERSION.RELEASE + "), ROM=" + rom
             + (isManualOverride ? " [MANUAL]" : " [AUTO]")
+            + (unsupportedHyperOsMiui ? " [HYPEROS/MIUI-UNSUPPORTED]" : "")
             + ", strictUdfps=" + strictUdfpsTouchStealing() + ", " + detail
             + ", device=" + Build.MANUFACTURER + "/" + Build.BRAND + "/" + Build.DEVICE;
     }

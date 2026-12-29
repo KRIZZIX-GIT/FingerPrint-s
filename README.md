@@ -1,26 +1,31 @@
 # FingerPrint-s (Non-Root Universal Edition)
 
-## What's new in v2.2
+## What's new in v3.0-nonroot
 
-- **46 local animations**: fullscreen effects, ROM-inspired styles, and custom animations, all with live previews and no network access.
-- **Speed & Tail**: global playback speed, plus an optional smooth fade-out or accelerated ending after a configurable delay.
-- **Eye fullscreen preview**: hide all controls to test the selected animation over the wallpaper.
-- **Fingerprint icons**: a catalog of 14 built-in vector icons, custom images/GIFs with circular cropping, and custom emoji or symbols. The icon appears only on the interactive lock screen and uses a fixed scanner touch area independent of icon size.
-
+- **Clean v3.0 release**: streamlined detection and overlay pipeline without experimental debug/HyperOS cruft.
+- **Two touch detection modes** in Tools (*Распознавание нажатия*):
+  - **Automatic** (*Автоматически*): standard lockscreen fingerprint touch detection for Pixel, AOSP, Samsung One UI, Nothing OS, OxygenOS/ColorOS, Evolution X, LineageOS, etc.
+  - **Touch area** (*Область нажатия*): a user-positioned and resizable invisible area on the lock screen (with a dashed preview outline while editing; automatically hidden on PIN/bouncer, notification shade, and after unlock).
+- **Catalog stability fix**: per-mode shader extraction, lazy base shader compilation, 2D fallback per card, and downscaled catalog wallpaper for budget GPUs.
+- **Unlock deduplication**: prevents double animation starts when multiple unlock callbacks arrive within ~350 ms.
+- **HyperOS / MIUI**: no longer supported in the Non-Root edition because the firmware does not pass fingerprint scanner touches to apps. Use [FingerPrint-s (Magisk Edition)](https://github.com/KRIZZIX-GIT/FingerPrint-s-Magisk) with root instead.
 
 [Русский](#русский) | [English](#english)
 
 ## Русский
 
-**FingerPrint-s (Non-Root Universal Edition)** — приложение для анимации разблокировки по отпечатку пальца и собственных значков сканера на экране блокировки. Работает **без root** на **Android 13–16+**: Samsung One UI, Xiaomi HyperOS / MIUI, OnePlus OxygenOS / ColorOS / Realme UI, Nothing OS, Google Pixel / AOSP, Evolution X, LineageOS и crDroid.
+**FingerPrint-s (Non-Root Universal Edition)** — приложение для анимации разблокировки по отпечатку пальца и собственных значков сканера на экране блокировки. Работает **без root** на **Android 13–16+**: Samsung One UI, OnePlus OxygenOS / ColorOS / Realme UI, Nothing OS, Google Pixel / AOSP, Evolution X, LineageOS и crDroid.
+
+> **Важно:** Xiaomi **HyperOS / MIUI** в Non-Root версии не поддерживается, так как система не передаёт приложениям касания сканера отпечатка. Для этих устройств используйте [FingerPrint-s (Magisk Edition)](https://github.com/KRIZZIX-GIT/FingerPrint-s-Magisk) (требуется root).
 
 ### Возможности
 
-- Анимации разблокировки, которые начинаются на экране блокировки и продолжаются на главном экране.
-- Собственная картинка, GIF или эмодзи поверх сканера на экране блокировки, с круговой обрезкой, масштабированием и перемещением.
-- Точная настройка положения X/Y и размера по пикселям. Область срабатывания имеет фиксированный размер и не увеличивается вместе с анимацией.
+- 100 локальных анимаций разблокировки, которые начинаются на экране блокировки и продолжаются на главном экране (без доступа в интернет).
+- Собственная картинка, GIF, эмодзи или один из встроенных векторных значков поверх сканера на экране блокировки, с круговой обрезкой, масштабированием и перемещением.
+- Два способа распознавания нажатия: **Автоматически** и **Область нажатия** (настраиваемая по позиции и размеру зона).
+- Точная настройка положения X/Y, размера, скорости и хвоста анимации.
 - Автоматическая загрузка обоев экрана блокировки или главного экрана; можно выбрать фото из галереи.
-- Автоматическое определение прошивки и ручной выбор из 8 профилей.
+- Автоматическое определение прошивки и ручной выбор из 7 профилей.
 - Мастер настройки из 2 шагов с инструкцией по разрешению ограниченных настроек.
 
 ### Установка и настройка
@@ -30,36 +35,22 @@
 3. Включите **Fingerprint's** в специальных возможностях. Если переключатель недоступен на Android 13–16, откройте **О приложении → три точки (⋮) → Разрешить ограниченные настройки**, затем снова включите службу.
 4. Для автоматических обоев предоставьте доступ ко всем файлам или выберите фото вручную.
 
-Без root Android может скрывать касания непосредственно по сканеру, поэтому поведение зависит от прошивки. Пользователям с root на AOSP / Pixel / LineageOS (Android 15–18) подойдёт [FingerPrint-s (Magisk Edition)](https://github.com/KRIZZIX-GIT/FingerPrint-s-Magisk).
-
 ## English
 
-**FingerPrint-s (Non-Root Universal Edition)** adds fingerprint unlock animations and custom fingerprint icons to the lock screen. It works **without root** on **Android 13–16+** across Samsung One UI, Xiaomi HyperOS / MIUI, OnePlus OxygenOS / ColorOS / Realme UI, Nothing OS, Google Pixel / AOSP, Evolution X, LineageOS, and crDroid.
+**FingerPrint-s (Non-Root Universal Edition)** adds fingerprint unlock animations and custom fingerprint icons to the lock screen. It works **without root** on **Android 13–16+** across Samsung One UI, OnePlus OxygenOS / ColorOS / Realme UI, Nothing OS, Google Pixel / AOSP, Evolution X, LineageOS, and crDroid.
+
+> **Note:** Xiaomi **HyperOS / MIUI** is not supported in the Non-Root edition because the system does not pass fingerprint scanner touches to apps. Use [FingerPrint-s (Magisk Edition)](https://github.com/KRIZZIX-GIT/FingerPrint-s-Magisk) (root) instead.
 
 ### Features
 
-- Unlock animations that start on the lock screen and continue onto the home screen.
-- Custom image, GIF, or emoji overlay on the lock screen fingerprint sensor, with a circular cropper for zooming and panning.
-- Pixel-precise X/Y position and size calibration. The touch trigger area stays fixed when the animation is made larger.
-- Automatic lock screen or home screen wallpaper, with an option to choose a photo from the gallery.
-- Automatic ROM detection and manual selection from 8 ROM profiles.
-- Two-step onboarding with a guide to allowing restricted settings.
+- 100 local unlock animations that start on the lock screen and continue onto the home screen (no network permissions).
+- Custom image, GIF, emoji, or built-in vector icon over the lock screen scanner, with circular crop, zoom, and pan.
+- Two touch detection options: **Automatic** and **Touch area** (user-positioned and resizable).
+- Pixel-accurate X/Y positioning, sizing, playback speed, and tail controls.
+- Automatic lock/home wallpaper extraction or custom photo from gallery.
+- Automatic ROM detection with manual selection across 7 profiles.
+- 2-step setup wizard with restricted-settings instructions.
 
-### Installation and setup
-
-1. Install the APK.
-2. Open the app and confirm or select your ROM.
-3. Enable **Fingerprint's** in Accessibility settings. If the switch is unavailable on Android 13–16, open **App Info → three dots (⋮) → Allow restricted settings**, then enable the service.
-4. For automatic wallpapers, grant all-files access, or choose a photo manually.
-
-Without root, Android may hide touches made directly on the fingerprint sensor, so behavior can vary between ROMs. Root users on AOSP / Pixel / LineageOS (Android 15–18) can use [FingerPrint-s (Magisk Edition)](https://github.com/KRIZZIX-GIT/FingerPrint-s-Magisk).
-
-## Build / Сборка
-
-```bash
-./gradlew testDebugUnitTest assembleDebug
-```
-
-## Credits / Авторы
+## Credits
 
 - by KRIZZIX & GROK
