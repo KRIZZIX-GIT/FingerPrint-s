@@ -96,15 +96,95 @@ public class HyperOsOverlayAndDiagTest {
     @Test
     public void diagnosticsBuffer_ringBufferCapsEvents() {
         LockscreenDiagnosticsBuffer buf = new LockscreenDiagnosticsBuffer();
-        for (int i = 0; i < 60; i++) {
+        assertEquals(150, LockscreenDiagnosticsBuffer.MAX_EVENTS);
+        for (int i = 0; i < 180; i++) {
             buf.recordEvent(1_000L + i * 10L, "GATE", "evt-" + i);
         }
         assertEquals(LockscreenDiagnosticsBuffer.MAX_EVENTS, buf.eventCount());
         String report = buf.formatReport("Header");
         assertFalse(report.contains("evt-0\n"));
-        assertTrue(report.contains("evt-59"));
+        assertTrue(report.contains("evt-179"));
         buf.clear();
         assertEquals(0, buf.eventCount());
         assertTrue(buf.windowsAboveOurs().isEmpty());
+    }
+
+    @Test
+    public void overlayRenderMode_postUnlockAndAutoFallbackAndWatchdog() {
+        // Never use DisplayOverlaySurface after unlock (home screen has no FOD window)
+        assertFalse(OverlayRenderMode.shouldUseDisplayOverlayNow(
+            OverlayRenderMode.AUTO, true, 34, false, false));
+        assertFalse(OverlayRenderMode.shouldUseDisplayOverlayNow(
+            OverlayRenderMode.DISPLAY_OVERLAY, true, 34, false, false));
+
+        // While locked on HyperOS API 34+, DisplayOverlay is enabled unless runtime fallback tripped
+        assertTrue(OverlayRenderMode.shouldUseDisplayOverlayNow(
+            OverlayRenderMode.AUTO, true, 34, true, false));
+        assertFalse(OverlayRenderMode.shouldUseDisplayOverlayNow(
+            OverlayRenderMode.AUTO, true, 34, true, true));
+
+        // Watchdog stall threshold is strictly > 500ms
+        assertFalse(OverlayRenderMode.isFrameStalled(1_000L, 1_500L));
+        assertTrue(OverlayRenderMode.isFrameStalled(1_000L, 1_501L));
+
+        // Hard safety timeout bounded to [2000, 8000]
+        assertEquals(2_000L, OverlayRenderMode.computeHardTimeoutMs(200L));
+        assertEquals(2_550L, OverlayRenderMode.computeHardTimeoutMs(1_350L));
+        assertEquals(8_000L, OverlayRenderMode.computeHardTimeoutMs(20_000L));
+    }
+
+    @Test
+    public void diagnosticsBuffer_capturesAllSignalsAndPreUnlockDeltaAndWarnings() {
+        LockscreenDiagnosticsBuffer buf = new LockscreenDiagnosticsBuffer();
+        buf.onSessionStart(10_000L);
+        buf.recordWatcherTouch(10_500L, "OUTSIDE", 0f, 0f, false, "obf-hyperos-ignored");
+        buf.recordA11yEvent(10_600L, "com.android.systemui", 2048, "android.widget.FrameLayout", 4);
+        buf.recordA11yEvent(10_650L, "com.android.systemui", 2048, "android.widget.FrameLayout", 4);
+        buf.recordScannerNodeDump(10_700L, "watcher-touch",
+            Arrays.asList("ImageView id=com.android.systemui:id/lock_icon [440,2000-640,2200] vis=true"));
+        buf.recordHbmReading(10_800L, "brightness", "val=255 enabled=true", true);
+        buf.recordUnlock(11_250L, "unlocked; scannerTouched=false animActive=false bouncer=false");
+
+        assertEquals(1, buf.sessionWatcherTouches());
+        assertEquals(2, buf.sessionA11yEvents());
+        assertEquals(1, buf.sessionScannerNodes());
+        assertEquals(1, buf.sessionHbmReadings());
+        assertEquals(750L, buf.lastPreUnlockDeltaMs());
+
+        String report = buf.formatReport("Header");
+        assertTrue(report.contains("Сигналы до разблокировки: watcher 1 / a11y-events 2 / scanner-nodes 1 / hbm 1"));
+        assertTrue(report.contains("за 0.75s до unlock"));
+        assertTrue(report.contains("systemui WINDOW_CONTENT_CHANGED(cct=4) FrameLayout x2"));
+        assertTrue(report.contains("com.android.systemui:id/lock_icon"));
+        assertTrue(report.contains("[TOUCH] OUTSIDE (0,0) REJECT reason=obf-hyperos-ignored"));
+        assertTrue(report.contains("[HBM] brightness val=255 enabled=true -> TRIGGER"));
+
+        // No [OURS] [OURS] duplication
+        LockscreenDiagnosticsBuffer.WindowSnap ours = new LockscreenDiagnosticsBuffer.WindowSnap(
+            "", "com.custom.glassfp", 4, 1, 0, 0, 1, 1, true, false, "OURS");
+        assertFalse(ours.formatLine().contains("[OURS] [OURS]"));
+
+        // Config warnings
+        List<String> hyperBad = LockscreenDiagnosticsBuffer.buildConfigWarnings(
+            true, false, DetectionMode.UNLOCK_ONLY, false);
+        assertEquals(2, hyperBad.size());
+        assertTrue(LockscreenDiagnosticsBuffer.buildConfigWarnings(
+            true, true, DetectionMode.AUTO, true).isEmpty());
+        assertTrue(LockscreenDiagnosticsBuffer.buildConfigWarnings(
+            false, false, DetectionMode.AUTO, false).isEmpty());
+    }
+
+    @Test
+    public void fodWindowMatcher_keyguardNodeIdsAndDiagBand() {
+        assertTrue(FodWindowMatcher.isKeyguardFingerprintNodeId("com.android.systemui:id/lock_icon"));
+        assertTrue(FodWindowMatcher.isKeyguardFingerprintNodeId("com.android.systemui:id/miui_gxzw_icon"));
+        assertTrue(FodWindowMatcher.isKeyguardFingerprintNodeId("com.android.systemui:id/udfps_view"));
+        assertTrue(FodWindowMatcher.isKeyguardFingerprintNodeId("com.android.systemui:id/device_entry_icon"));
+        assertFalse(FodWindowMatcher.isKeyguardFingerprintNodeId("com.android.systemui:id/clock_view"));
+        assertFalse(FodWindowMatcher.isKeyguardFingerprintNodeId("com.android.systemui:id/settings_fod"));
+
+        assertTrue(FodWindowMatcher.overlapsScannerBandForDiag(480, 2050, 600, 2200, 540, 2138, 1080, 2400));
+        // Full-screen container is excluded
+        assertFalse(FodWindowMatcher.overlapsScannerBandForDiag(0, 0, 1080, 2400, 540, 2138, 1080, 2400));
     }
 }

@@ -75,4 +75,15 @@ public class TriggerGateTest {
         g.reset();
         assertTrue(g.onSignal("outside-touch", 1_100L));
     }
+
+    @Test public void duplicateUnlockWithin350msIsDeduped() {
+        TriggerGate g = new TriggerGate();
+        assertTrue(g.onUnlockTransition("unlock-transition", 10_000L, false));
+        // Duplicate unlock 140ms later (e.g. keyguard flicker / DisplayListener + USER_PRESENT)
+        assertFalse(g.onUnlockTransition("unlock-transition", 10_140L, false));
+        assertTrue(g.lastDecision().contains("DEDUPED"));
+        assertFalse(g.onUnlockTransition("unlock-transition", 10_349L, false));
+        // After the 350ms dedupe window, a fresh unlock transition is accepted
+        assertTrue(g.onUnlockTransition("unlock-transition", 10_350L, false));
+    }
 }

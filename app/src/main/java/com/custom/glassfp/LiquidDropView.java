@@ -527,7 +527,39 @@ private boolean animActive = false;
     public static final float OVERLAP_FADE_MS = 150f;
     private final long[] instanceFadeNs = new long[AnimationInstances.MAX_INSTANCES];
 
+    private long frameCounter = 0L;
+    private long externalFrameTimeNs = -1L;
+
     public int activeInstanceCount() { return instanceCount; }
+    public long getFrameCount() { return frameCounter; }
+    public void setExternalFrameTimeNs(long frameTimeNanos) { this.externalFrameTimeNs = frameTimeNanos; }
+
+    public long estimateMaxDurationMs() {
+        long scaled = Math.round(baseDurationMs() / Math.max(0.25f, animSpeedMultiplier));
+        long hold = Math.max(0L, tailDelayMs);
+        return scaled + hold;
+    }
+
+    public long[] exportRunningInstanceStarts() {
+        if (!animActive || instanceCount <= 0) return new long[0];
+        long[] copy = new long[instanceCount];
+        System.arraycopy(instanceStarts, 0, copy, 0, instanceCount);
+        return copy;
+    }
+
+    public void importRunningInstanceStarts(long[] starts, Runnable onEnd) {
+        if (starts == null || starts.length == 0) return;
+        cancelRevealAnimation();
+        instanceCount = 0;
+        for (int i = 0; i < starts.length && i < AnimationInstances.MAX_INSTANCES; i++) {
+            addInstance(starts[i]);
+        }
+        animActive = instanceCount > 0;
+        onAnimEnd = onEnd;
+        hideIdleIconDuringTouch = true;
+        idleRevealAlpha = 0f;
+        invalidate();
+    }
 
     private void addInstance(long startNs) {
         if (instanceCount == AnimationInstances.MAX_INSTANCES) {
@@ -961,7 +993,7 @@ private boolean animActive = false;
         addInstance(startNs);
         if (onEnd != null || instanceCount == 1) onAnimEnd = onEnd;
 
-        if (!isPreviewMode && iconType != ICON_NONE) {
+        if (!isPreviewMode && iconType != ICON_NONE && isAttachedToWindow()) {
             popAnimator = ValueAnimator.ofFloat(1f, 1.32f);
             popAnimator.setDuration(Math.max(60L, Math.round(220L / animSpeedMultiplier)));
             popAnimator.setInterpolator(new DecelerateInterpolator());
@@ -1016,14 +1048,30 @@ private boolean animActive = false;
 
         ensureDummyBackground();
 
+        frameCounter++;
         float baseDurationMs = baseDurationMs();
-        long nowNs = System.nanoTime();
+        long nowNs = (externalFrameTimeNs > 0L) ? externalFrameTimeNs : System.nanoTime();
         if (instanceCount == 0) addInstance(animStartNs > 0L ? animStartNs : nowNs);
+
+        // When driven off-window (DisplayOverlaySurface), advance icon pop-fade deterministically from frame time.
+        if (!isAttachedToWindow() && !isPreviewMode && iconType != ICON_NONE && !hideIdleIconDuringTouch) {
+            long newestStart = instanceStarts[instanceCount - 1];
+            float popDurMs = Math.max(60f, 220f / Math.max(0.25f, animSpeedMultiplier));
+            float popElapsed = Math.max(0f, (nowNs - newestStart) / 1_000_000f);
+            float t = Math.min(1f, popElapsed / popDurMs);
+            float decel = 1f - (1f - t) * (1f - t);
+            touchPopScale = 1f + 0.32f * decel;
+            idleRevealAlpha = Math.max(0f, 1f - t);
+            if (t >= 1f) {
+                hideIdleIconDuringTouch = true;
+                idleRevealAlpha = 0f;
+            }
+        }
 
         // Drop finished instances (keep order, oldest first).
         int alive = 0;
         for (int i = 0; i < instanceCount; i++) {
-            float elapsedMs = (nowNs - instanceStarts[i]) / 1_000_000f;
+            float elapsedMs = Math.max(0f, (nowNs - instanceStarts[i]) / 1_000_000f);
             AnimationTiming.computeFrame(elapsedMs, baseDurationMs, animSpeedMultiplier,
                 tailMode, tailDelayMs, instanceFrame);
             if (!instanceFrame.finished && overlapFade(i, nowNs) > 0f) {
@@ -1050,7 +1098,7 @@ private boolean animActive = false;
 
         boolean newEffect = AnimationCatalog.isNewEffect(animMode);
         for (int i = 0; i < instanceCount; i++) {
-            float elapsedMs = (nowNs - instanceStarts[i]) / 1_000_000f;
+            float elapsedMs = Math.max(0f, (nowNs - instanceStarts[i]) / 1_000_000f);
             AnimationTiming.computeFrame(elapsedMs, baseDurationMs, animSpeedMultiplier,
                 tailMode, tailDelayMs, instanceFrame);
             float progress = instanceFrame.progress;

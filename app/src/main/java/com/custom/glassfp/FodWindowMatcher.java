@@ -83,6 +83,23 @@ public final class FodWindowMatcher {
         return classify(title, viewId, className, desc) != Kind.NONE;
     }
 
+    /**
+     * Matches SystemUI keyguard fingerprint/lock-icon node resource IDs
+     * (e.g. com.android.systemui:id/lock_icon, udfps_view, miui_gxzw_icon, fod_icon, device_entry_icon).
+     */
+    public static boolean isKeyguardFingerprintNodeId(String viewId) {
+        String id = n(viewId);
+        if (id.isEmpty()) return false;
+        int slash = id.lastIndexOf('/');
+        if (slash >= 0) id = id.substring(slash + 1);
+        if (id.contains("settings")) return false;
+        return hasFodToken(id)
+            || id.contains("lock_icon")
+            || id.contains("lockicon")
+            || id.contains("device_entry_icon")
+            || id.contains("keyguard_fingerprint");
+    }
+
     /** Window titles that are definitely unrelated system UI overlays (never a FOD highlight). */
     public static boolean isExcludedOverlayTitle(String title) {
         String t = n(title);
@@ -116,6 +133,23 @@ public final class FodWindowMatcher {
         float dx = scannerX - closestX;
         float dy = scannerY - closestY;
         return (dx * dx + dy * dy) <= (margin * margin);
+    }
+
+    /**
+     * Generous scanner-band check for diagnostics node dumping: captures SystemUI keyguard nodes
+     * intersecting a vertical/horizontal band around the scanner (excluding full-screen containers).
+     */
+    public static boolean overlapsScannerBandForDiag(int left, int top, int right, int bottom,
+                                                     int scannerX, int scannerY,
+                                                     int screenW, int screenH) {
+        int w = right - left;
+        int h = bottom - top;
+        if (w <= 0 || h <= 0 || screenW <= 0 || screenH <= 0) return false;
+        if (w >= screenW * 0.95f && h >= screenH * 0.80f) return false;
+        int bandHalfX = Math.max(220, screenW / 3);
+        int bandHalfY = Math.max(220, screenH / 8);
+        return right >= (scannerX - bandHalfX) && left <= (scannerX + bandHalfX)
+            && bottom >= (scannerY - bandHalfY) && top <= (scannerY + bandHalfY);
     }
 
     /**

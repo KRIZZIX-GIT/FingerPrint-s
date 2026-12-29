@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
@@ -19,17 +20,17 @@ import androidx.annotation.RequiresApi;
  * API 34+ zero-input-channel overlay rendered onto a raw SurfaceControl attached via
  * AccessibilityService.attachAccessibilityOverlayToDisplay().
  *
- * Why a raw SurfaceControl instead of SurfaceControlViewHost.setView(view, w, h):
- * - In AOSP Android 14 WindowlessWindowManager, SurfaceControlViewHost.setView(view, w, h)
- *   constructs LayoutParams with flags=0 and calls grantInputChannel(), making a full-screen
- *   overlay touchable and blocking lockscreen/scanner touches.
- * - A raw SurfaceControl has NO InputChannel at all: it is 100% pass-through for touch input,
- *   while DisplayContent.mA11yOverlayLayer places it at layer (Integer.MAX_VALUE - 1), above
- *   mWindowingLayer (which contains TYPE_SECURE_SYSTEM_OVERLAY / MIUI Gxzw windows).
- * - Surface.lockHardwareCanvas() uses GPU-accelerated HWUI/Skia (supporting AGSL RuntimeShader).
+ * Driven explicitly by Choreographer.FrameCallback (passing frameTimeNanos directly into
+ * LiquidDropView so detached views advance deterministically without relying on invalidate()).
+ * Any render error immediately releases the SurfaceControl and notifies ErrorListener so a
+ * frozen frame can never remain on screen.
  */
 @RequiresApi(api = 34)
 public final class DisplayOverlaySurface {
+
+    public interface ErrorListener {
+        void onSurfaceError(String reason, Throwable error);
+    }
 
     private static final String TAG = "GlassFP";
 
@@ -37,18 +38,30 @@ public final class DisplayOverlaySurface {
     private final int width;
     private final int height;
     private final boolean continuous;
+    private final ErrorListener errorListener;
     private SurfaceControl surfaceControl;
     private Surface surface;
     private boolean released = false;
     private boolean visible = true;
     private float alpha = 1f;
     private boolean frameLoopActive = false;
+    private long renderedFrames = 0L;
+    private long lastFrameUptimeMs = 0L;
 
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
         @Override
         public void doFrame(long frameTimeNanos) {
             if (released || !frameLoopActive) return;
-            renderFrameSafe();
+            if (view instanceof LiquidDropView) {
+                ((LiquidDropView) view).setExternalFrameTimeNs(frameTimeNanos);
+            }
+            if (!renderFrameSafe()) {
+                return;
+            }
+            if (view instanceof LiquidDropView && !((LiquidDropView) view).isRunning()) {
+                stopFrameLoop();
+                return;
+            }
             if (!released && frameLoopActive) {
                 Choreographer.getInstance().postFrameCallback(this);
             }
@@ -56,13 +69,16 @@ public final class DisplayOverlaySurface {
     };
 
     private DisplayOverlaySurface(View view, SurfaceControl sc, Surface surface,
-                                  int width, int height, boolean continuous) {
+                                  int width, int height, boolean continuous,
+                                  ErrorListener errorListener) {
         this.view = view;
         this.surfaceControl = sc;
         this.surface = surface;
         this.width = width;
         this.height = height;
         this.continuous = continuous;
+        this.errorListener = errorListener;
+        this.lastFrameUptimeMs = SystemClock.uptimeMillis();
     }
 
     public static DisplayOverlaySurface attach(AccessibilityService service,
@@ -74,6 +90,19 @@ public final class DisplayOverlaySurface {
                                                int height,
                                                int zLayer,
                                                boolean continuous) {
+        return attach(service, name, view, left, top, width, height, zLayer, continuous, null);
+    }
+
+    public static DisplayOverlaySurface attach(AccessibilityService service,
+                                               String name,
+                                               View view,
+                                               int left,
+                                               int top,
+                                               int width,
+                                               int height,
+                                               int zLayer,
+                                               boolean continuous,
+                                               ErrorListener errorListener) {
         if (Build.VERSION.SDK_INT < 34) {
             throw new UnsupportedOperationException("DisplayOverlaySurface requires API 34+");
         }
@@ -105,8 +134,10 @@ public final class DisplayOverlaySurface {
             view.measure(wSpec, hSpec);
             view.layout(0, 0, safeW, safeH);
 
-            DisplayOverlaySurface holder = new DisplayOverlaySurface(view, sc, surf, safeW, safeH, continuous);
-            // Verify hardware canvas rendering works right now; if GPU driver rejects it, caller falls back.
+            DisplayOverlaySurface holder = new DisplayOverlaySurface(
+                view, sc, surf, safeW, safeH, continuous, errorListener);
+            // Render the first frame synchronously to verify GPU lockHardwareCanvas works;
+            // caller should NOT call requestRender() again synchronously right after attach().
             holder.renderFrameOrThrow();
             if (continuous) {
                 holder.startFrameLoop();
@@ -128,6 +159,14 @@ public final class DisplayOverlaySurface {
 
     public View getView() {
         return view;
+    }
+
+    public long getRenderedFrames() {
+        return renderedFrames;
+    }
+
+    public long getLastFrameUptimeMs() {
+        return lastFrameUptimeMs;
     }
 
     public boolean isValid() {
@@ -179,22 +218,37 @@ public final class DisplayOverlaySurface {
     }
 
     private void renderFrameOrThrow() {
-        if (released || surface == null || !surface.isValid()) return;
+        if (released || surface == null || !surface.isValid()) {
+            throw new IllegalStateException("Surface invalid or released");
+        }
         Canvas canvas = surface.lockHardwareCanvas();
+        if (canvas == null) {
+            throw new IllegalStateException("lockHardwareCanvas returned null");
+        }
         try {
             canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
             view.draw(canvas);
         } finally {
             surface.unlockCanvasAndPost(canvas);
         }
+        renderedFrames++;
+        lastFrameUptimeMs = SystemClock.uptimeMillis();
     }
 
-    private void renderFrameSafe() {
+    private boolean renderFrameSafe() {
         try {
             renderFrameOrThrow();
+            return true;
         } catch (Throwable t) {
-            Log.w(TAG, "DisplayOverlaySurface render failed: " + t.getMessage());
-            stopFrameLoop();
+            Log.w(TAG, "DisplayOverlaySurface render failed, releasing surface: " + t.getMessage());
+            // Never leave a frozen frame on screen: release immediately and notify caller to fall back.
+            release();
+            if (errorListener != null) {
+                try {
+                    errorListener.onSurfaceError(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName(), t);
+                } catch (Throwable ignored) {}
+            }
+            return false;
         }
     }
 

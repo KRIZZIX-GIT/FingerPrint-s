@@ -781,12 +781,21 @@ public class MainActivity extends Activity {
         final String report;
         if (saved == null || saved.trim().isEmpty()) {
             DeviceCompatProfile p = DeviceCompatProfile.resolve(this);
+            boolean optical = prefs.getInt("scanner_type", p.defaultScannerType())
+                == TouchDetectorOverlayService.SCANNER_OPTICAL;
+            int dm = PrefsHelper.detectionMode(prefs);
+            StringBuilder warnSb = new StringBuilder();
+            for (String w : LockscreenDiagnosticsBuffer.buildConfigWarnings(p.hyperOsFodHandling(), optical, dm, false)) {
+                warnSb.append(w).append("\n");
+            }
             report = "=== FingerPrint-s Diagnostics ===\n"
-                + "App: 2.9.2-nonroot (API " + Build.VERSION.SDK_INT + ", Android " + Build.VERSION.RELEASE + ")\n"
+                + "App: 2.9.3-nonroot (API " + Build.VERSION.SDK_INT + ", Android " + Build.VERSION.RELEASE + ")\n"
                 + "Device: " + Build.MANUFACTURER + " / " + Build.BRAND + " / " + Build.MODEL + "\n"
                 + "ROM profile: " + p.rom + " (hyperOsFod=" + p.hyperOsFodHandling() + ")\n"
-                + "Detection: " + DetectionMode.shortName(PrefsHelper.detectionMode(prefs), false)
-                + " | Render: " + OverlayRenderMode.shortName(PrefsHelper.renderMode(prefs), false) + "\n\n"
+                + "Detection: " + DetectionMode.shortName(dm, false)
+                + " | Render: " + OverlayRenderMode.shortName(PrefsHelper.renderMode(prefs), false) + "\n"
+                + "Scanner: type=" + (optical ? "optical" : "ultrasonic") + "\n"
+                + warnSb.toString() + "\n"
                 + tr(
                     "Данных с экрана блокировки пока нет.\n"
                     + "1. Заблокируйте телефон.\n"
@@ -2192,15 +2201,18 @@ public class MainActivity extends Activity {
             ult.setTextColor(u ? HomeUi.ON_ACCENT : HomeUi.TEXT);
             opt.setTextColor(!u ? HomeUi.ON_ACCENT : HomeUi.TEXT);
         };
+        final Runnable[] warnRef = new Runnable[1];
         ult.setOnClickListener(v -> {
             prefs.edit().putInt("scanner_type", TouchDetectorOverlayService.SCANNER_ULTRASONIC).apply();
             PrefsHelper.mirrorCriticalToDeviceProtected(this);
             paintScanner.run();
+            if (warnRef[0] != null) warnRef[0].run();
         });
         opt.setOnClickListener(v -> {
             prefs.edit().putInt("scanner_type", TouchDetectorOverlayService.SCANNER_OPTICAL).apply();
             PrefsHelper.mirrorCriticalToDeviceProtected(this);
             paintScanner.run();
+            if (warnRef[0] != null) warnRef[0].run();
         });
         paintScanner.run();
         LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
@@ -2209,14 +2221,44 @@ public class MainActivity extends Activity {
         scannerRow.addView(opt, new LinearLayout.LayoutParams(0, dp(46), 1f));
         sheet.add(scannerRow);
 
+        final TextView configWarnView = new TextView(this);
+        configWarnView.setTextColor(0xFFFFB74D);
+        configWarnView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        configWarnView.setPadding(dp(12), dp(8), dp(12), dp(8));
+        configWarnView.setBackground(HomeUi.ripple(this, 0x26FFB74D, 14, 0x66FFB74D, 1));
+        final Runnable paintConfigWarn = () -> {
+            DeviceCompatProfile p = DeviceCompatProfile.resolve(this);
+            boolean optical = prefs.getInt("scanner_type", p.defaultScannerType())
+                == TouchDetectorOverlayService.SCANNER_OPTICAL;
+            int dm = PrefsHelper.detectionMode(prefs);
+            java.util.List<String> ws = LockscreenDiagnosticsBuffer.buildConfigWarnings(
+                p.hyperOsFodHandling(), optical, dm, isRussianUi());
+            if (ws.isEmpty()) {
+                configWarnView.setVisibility(View.GONE);
+            } else {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < ws.size(); i++) {
+                    if (i > 0) sb.append("\n");
+                    sb.append(ws.get(i));
+                }
+                configWarnView.setText(sb.toString());
+                configWarnView.setVisibility(View.VISIBLE);
+            }
+        };
+
         sheet.add(HomeUi.sectionLabel(this, tr("Способ распознавания нажатия", "Press detection mode")), 10);
         TextView detBtn = HomeUi.pillButton(this, "", false);
         detBtn.setGravity(Gravity.CENTER_VERTICAL);
         detBtn.setPadding(dp(16), dp(6), dp(16), dp(6));
-        Runnable paintDet = () -> detBtn.setText("🎯  " + DetectionMode.shortName(PrefsHelper.detectionMode(prefs), isRussianUi()) + "   ›");
+        Runnable paintDet = () -> {
+            detBtn.setText("🎯  " + DetectionMode.shortName(PrefsHelper.detectionMode(prefs), isRussianUi()) + "   ›");
+            paintConfigWarn.run();
+        };
+        warnRef[0] = paintConfigWarn;
         paintDet.run();
         detBtn.setOnClickListener(v -> showDetectionModePicker(paintDet));
         sheet.add(detBtn, 4);
+        sheet.add(configWarnView, 6);
 
         sheet.add(HomeUi.sectionLabel(this, tr("Режим отрисовки (HyperOS)", "Render mode (HyperOS)")), 10);
         TextView renderBtn = HomeUi.pillButton(this, "", false);
