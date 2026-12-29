@@ -48,7 +48,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     public static final String ACTION_REFRESH_STATE = "com.custom.glassfp.ACTION_REFRESH_STATE";
 
     private static final long WALLPAPER_SYNC_MS = 60_000L;
-    private static final long TOUCH_COOLDOWN_MS = 650L;
+    private static final long TOUCH_COOLDOWN_MS = AnimationInstances.DEBOUNCE_MS;
     private static final long TOUCH_VALID_WINDOW_MS = 3_000L;
     private static final long LOCKSCREEN_TIMEOUT_MS = 1_800L;
 
@@ -58,6 +58,40 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private CameraManager camMgr;
     private DisplayManager displayManager;
     private int lastDisplayState = Display.STATE_UNKNOWN;
+    private boolean lastDisplayStateWasOff = false;
+
+    /** Screen off while locked: keep the icon overlay mounted, visible and fully opaque. */
+    private void keepIconWhileScreenOff() {
+        if (!isLocked() || blockedByNonFp) return;
+        iconCtl.onScreenOffWhileLocked(SystemClock.uptimeMillis());
+        if (iconOverlayView == null || !iconOverlayAttached || !iconOverlayView.isAttachedToWindow()) {
+            syncIconOverlay();
+        }
+        if (iconOverlayView != null && iconOverlayAttached) {
+            iconOverlayView.animate().cancel();
+            iconOverlayView.resetIdleIcon();
+            iconOverlayView.setAlpha(1f);
+            iconOverlayView.setVisibility(View.VISIBLE);
+            iconHiddenByTouch = false;
+        }
+    }
+
+    private void preShowIconOnWake() {
+        if (!isLocked() || blockedByNonFp) return;
+        if (iconOverlayView == null || !iconOverlayAttached || !iconOverlayView.isAttachedToWindow()) {
+            syncIconOverlay();
+        }
+        if (iconOverlayView != null && iconOverlayAttached && !bouncerShown) {
+            iconOverlayView.animate().cancel();
+            if (iconHiddenByTouch || iconOverlayView.getVisibility() != View.VISIBLE
+                || iconOverlayView.getAlpha() < 1f) {
+                iconOverlayView.resetIdleIcon();
+                iconHiddenByTouch = false;
+            }
+            iconOverlayView.setVisibility(View.VISIBLE);
+            iconOverlayView.setAlpha(1f);
+        }
+    }
 
     private LiquidDropView dropView;
     private LiquidDropView iconOverlayView;
@@ -88,6 +122,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     private boolean bouncerShown = false;
     private long lastBouncerScanMs = 0L;
     private boolean iconHiddenByTouch = false;
+    private final UnlockSourceTracker unlockSrc = new UnlockSourceTracker();
 
     private final Runnable iconVisibilityTick = new Runnable() {
         @Override public void run() {
@@ -111,9 +146,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 if (iconHiddenByTouch || iconOverlayView.getVisibility() != View.VISIBLE) {
                     iconHiddenByTouch = false;
                     iconOverlayView.resetIdleIcon();
+                    iconOverlayView.animate().cancel();
                     iconOverlayView.setVisibility(View.VISIBLE);
-                    iconOverlayView.setAlpha(0f);
-                    iconOverlayView.animate().alpha(1f).setDuration(140L).start();
+                    iconOverlayView.setAlpha(1f);
                 }
             } else if (!iconHiddenByTouch) {
                 iconHiddenByTouch = true;
@@ -135,6 +170,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     /** Non-root has no finger-up event: treat the failed-attempt message / timeout as release. */
     private void onScannerAttemptFailed() {
         iconCtl.onAuthFailed(SystemClock.uptimeMillis());
+        unlockSrc.onAuthFailed(SystemClock.uptimeMillis());
         // Check shortly after: restore only if still locked and the bouncer is not shown.
         uiHandler.postDelayed(() -> {
             if (!isLocked()) iconCtl.onAuthSucceeded(SystemClock.uptimeMillis());
@@ -218,7 +254,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         bouncerShown = shown;
         Log.i(LOG_TAG, "bouncer " + (shown ? "shown" : "hidden"));
         iconCtl.onBouncerShown(shown, SystemClock.uptimeMillis());
-        if (shown && animActive && isLocked()) destroyOverlay("bouncer-shown");
+        if (shown) unlockSrc.onBouncerShown(SystemClock.uptimeMillis());
         applyIconVisibility();
     }
 
@@ -240,10 +276,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     };
 
     private final Runnable recheckIconOverlayRunnable = () -> {
-        if (isLocked() && isScreenOn() && !blockedByNonFp) {
+        if (isLocked() && !blockedByNonFp) {
             if (iconOverlayView == null || !iconOverlayAttached || !iconOverlayView.isAttachedToWindow()) {
                 Log.i(LOG_TAG, "iconOverlay watchdog: re-mounting missing lockscreen icon");
-                unmountIconOverlay();
                 syncIconOverlay();
             }
         }
@@ -268,17 +303,24 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 || lastDisplayState == Display.STATE_DOZE
                 || lastDisplayState == Display.STATE_DOZE_SUSPEND);
             lastDisplayState = state;
-            if (wasOffOrDoze && state == Display.STATE_ON) {
+            boolean awake = state == Display.STATE_ON || state == Display.STATE_ON_SUSPEND;
+            boolean doze = state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND;
+            if ((wasOffOrDoze && awake) || (lastDisplayStateWasOff && doze)) {
                 if (prevLocked && !isLocked() && !unlockHandled && !blockedByNonFp) {
                     Log.i(LOG_TAG, "DisplayListener: instant AOD/Doze -> STATE_ON unlock detected");
                     onUnlocked();
-                } else if (isLocked() && !animActive) {
-                    mountTouchWatcher();
-                    syncIconOverlay();
+                } else if (isLocked()) {
+                    // Earliest wake signal: make sure the custom icon is attached and fully visible
+                    // before the panel lights up, without any fade-in.
+                    preShowIconOnWake();
+                    if (awake && !animActive) mountTouchWatcher();
                 }
-            } else if (state == Display.STATE_OFF || state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND) {
-                unmountIconOverlay();
+            } else if (state == Display.STATE_OFF) {
+                // Keep the custom icon attached and visible while locked, so it is already on
+                // screen when the display wakes (no stock-icon flash).
+                keepIconWhileScreenOff();
             }
+            lastDisplayStateWasOff = state == Display.STATE_OFF || state == Display.STATE_DOZE_SUSPEND;
         }
     };
 
@@ -325,6 +367,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
                     resetState(lockedNow);
                     if (prevLocked) {
+                        preShowIconOnWake();
                         mountTouchWatcher();
                         if (recentAodTouch) {
                             scannerTouched = true;
@@ -346,8 +389,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     resetState(true);
                     uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
                     unmountTouchWatcher();
-                    unmountIconOverlay();
                     destroyOverlay("screen-off");
+                    keepIconWhileScreenOff();
                     break;
                 case Intent.ACTION_USER_PRESENT:
                     onUnlocked();
@@ -527,6 +570,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
                     scannerTouched = true;
                     lastTouchMs = SystemClock.uptimeMillis();
+                    unlockSrc.onScannerTouch(lastTouchMs);
                     if (bouncerShown) return false;
                     uiHandler.post(this::onScannerFingerDown);
                     uiHandler.post(this::onLockscreenTouch);
@@ -576,7 +620,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         int displayState = display != null ? display.getState() : Display.STATE_ON;
         boolean displayOff = displayState == Display.STATE_OFF || displayState == Display.STATE_DOZE
             || displayState == Display.STATE_DOZE_SUSPEND;
-        if (!isLocked() || !isScreenOn() || displayOff || blockedByNonFp) {
+        if (!isLocked() || blockedByNonFp) {
             unmountIconOverlay();
             return;
         }
@@ -694,9 +738,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             destroyOverlay("lockscreen-touch-rejected");
             return;
         }
-        if (animActive && isAttached && dropView != null && dropView.isRunning()) {
-            return;
-        }
+        // Re-trigger allowed while an animation is playing: a new instance starts immediately.
         if (lastAnimMs > 0L && (now - lastAnimMs) < TOUCH_COOLDOWN_MS) {
             return;
         }
@@ -717,16 +759,17 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         unmountIconOverlay();
         uiHandler.removeCallbacks(lockscreenTimeoutRunnable);
 
-        boolean recentScanner = scannerTouched
-            || (lastTouchMs > 0L && (SystemClock.uptimeMillis() - lastTouchMs) <= 2_500L);
-        if (blockedByNonFp && !recentScanner && !(animActive && isAttached)) {
-            destroyOverlay("unlock-blocked-by-non-fp");
+        long now = SystemClock.uptimeMillis();
+        boolean fingerprintUnlock = unlockSrc.isFingerprintUnlockNonRoot(now);
+        Log.i(LOG_TAG, "onUnlocked: fingerprintUnlock=" + fingerprintUnlock + " bouncerShown=" + bouncerShown);
+        unlockSrc.reset();
+        if (!fingerprintUnlock || bouncerShown) {
+            // Unlocked with PIN / password / pattern (possibly after a failed fingerprint):
+            // never play or continue the fingerprint animation.
+            destroyOverlay("unlock-not-fingerprint");
             return;
         }
-        if (blockedByNonFp) {
-            Log.i(LOG_TAG, "onUnlocked: ignoring blockedByNonFp because scanner touch is recent/active");
-            blockedByNonFp = false;
-        }
+        blockedByNonFp = false;
 
         if (isAttached && dropView != null && dropView.isRunning()) {
             Log.i(LOG_TAG, "onUnlocked: continuing animation onto home screen");
@@ -734,20 +777,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             return;
         }
 
-        long now = SystemClock.uptimeMillis();
-        boolean recentTouch = scannerTouched || (lastTouchMs > 0L && (now - lastTouchMs) <= TOUCH_VALID_WINDOW_MS);
-        SharedPreferences sp = PrefsHelper.getPrefs(this);
-        // Default true everywhere; on Android 14-16 strict UDFPS profiles the fallback is essential
-        // for non-root users because the UDFPS overlay swallows the initial touch.
-        boolean unlockFallback = sp.getBoolean(PREF_UNLOCK_FALLBACK, true)
-            || profile().strictUdfpsTouchStealing();
-
-        if (recentTouch && !animActive) {
-            playAnimation(false);
-            return;
-        }
-
-        if (unlockFallback && !animActive && km != null && km.isKeyguardSecure()) {
+        if (!animActive) {
             playAnimation(false);
             return;
         }
@@ -886,6 +916,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             && isCredentialClick(cls, desc);
 
         if (textChangedInField || clickedCredentialKey) {
+            unlockSrc.onCredentialInput(SystemClock.uptimeMillis());
             if (hasRecentScannerTouch()) {
                 Log.i(LOG_TAG, "credential event ignored during recent scanner touch: type=" + type
                     + " pkg=" + pkg + " cls=" + cls + " desc=" + desc);
@@ -948,6 +979,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 blockedByNonFp = false;
                 scannerTouched = true;
                 lastTouchMs = SystemClock.uptimeMillis();
+                unlockSrc.onScannerTouch(lastTouchMs);
                 onLockscreenTouch();
             }
         }
@@ -1014,14 +1046,14 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         int screenW = screen[0];
         int screenH = screen[1];
 
-        int maxDia = Math.max(iconSize, effectSize);
-        boolean fullscreen = AnimationCatalog.isFullscreen(mode);
-        int boxW = fullscreen ? screenW : Math.round(maxDia * 3.7f);
-        int boxH = fullscreen ? screenH : Math.round(maxDia * 3.7f);
-        int left = fullscreen ? 0 : (cx - boxW / 2);
-        int top = fullscreen ? 0 : (cy - boxH / 2);
-        float localCx = fullscreen ? cx : (boxW / 2f);
-        float localCy = fullscreen ? cy : (boxH / 2f);
+        // Always a full-screen window: a box sized from the effect size used to clip particles
+        // and shader effects along the straight edge of the window (the "invisible wall").
+        int boxW = WindowManager.LayoutParams.MATCH_PARENT;
+        int boxH = WindowManager.LayoutParams.MATCH_PARENT;
+        int left = 0;
+        int top = 0;
+        float localCx = cx;
+        float localCy = cy;
 
         dropView = new LiquidDropView(this);
         dropView.setPreviewMode(false);
@@ -1046,8 +1078,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
 
         dropParams = new WindowManager.LayoutParams(
-            boxW,
-            boxH,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE |
