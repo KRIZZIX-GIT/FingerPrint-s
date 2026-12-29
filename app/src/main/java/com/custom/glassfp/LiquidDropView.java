@@ -464,6 +464,8 @@ public class LiquidDropView extends View {
     private String customSymbol = "👻";
     private Drawable customDrawable;
     private boolean hideIdleIconDuringTouch = false;
+    private boolean aroundStockFod = false;
+    private final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private boolean isPreviewMode = false;
 
     private float idleRevealAlpha = 1f;
@@ -841,9 +843,13 @@ private boolean animActive = false;
                 d.setCallback(new Drawable.Callback() {
                     @Override public void invalidateDrawable(Drawable who) { invalidate(); }
                     @Override public void scheduleDrawable(Drawable who, Runnable what, long when) {
-                        postDelayed(what, Math.max(0L, when - android.os.SystemClock.uptimeMillis()));
+                        long delay = Math.max(0L, when - android.os.SystemClock.uptimeMillis());
+                        if (isAttachedToWindow()) postDelayed(what, delay); else mainHandler.postDelayed(what, delay);
                     }
-                    @Override public void unscheduleDrawable(Drawable who, Runnable what) { removeCallbacks(what); }
+                    @Override public void unscheduleDrawable(Drawable who, Runnable what) {
+                        removeCallbacks(what);
+                        mainHandler.removeCallbacks(what);
+                    }
                 });
                 if (d instanceof AnimatedImageDrawable) {
                     ((AnimatedImageDrawable) d).start();
@@ -854,6 +860,15 @@ private boolean animActive = false;
         }
         invalidate();
         return loaded;
+    }
+
+    public void setAroundStockFod(boolean enabled) {
+        this.aroundStockFod = enabled;
+        invalidate();
+    }
+
+    public boolean isAnimatedCustomIcon() {
+        return customDrawable instanceof AnimatedImageDrawable;
     }
 
     @Override
@@ -1025,7 +1040,7 @@ private boolean animActive = false;
             if (onAnimEnd != null) {
                 Runnable cb = onAnimEnd;
                 onAnimEnd = null;
-                post(cb);
+                if (isAttachedToWindow()) post(cb); else mainHandler.post(cb);
             }
             invalidate();
             return;
@@ -1045,6 +1060,11 @@ private boolean animActive = false;
             if (frameAlpha < 0.999f) {
                 fadeLayer = canvas.saveLayerAlpha(0f, 0f, (float) w, (float) h, Math.round(frameAlpha * 255f));
             }
+            int scaleSave = -1;
+            if (aroundStockFod) {
+                scaleSave = canvas.save();
+                canvas.scale(1.22f, 1.22f, centerX, centerY);
+            }
             if (newEffect) {
                 drawExtra(canvas, w, h, progress);
             } else {
@@ -1053,11 +1073,14 @@ private boolean animActive = false;
             if (animMode == MODE_EMOJI) {
                 drawEmojiBurstParticles(canvas, progress);
             }
+            if (scaleSave >= 0) canvas.restoreToCount(scaleSave);
             if (fadeLayer >= 0) canvas.restoreToCount(fadeLayer);
         }
 
         // Рисуем кастомный значок/GIF поверх волны с плавным pop-fade, чтобы он не перекрывался шейдером
-        drawCustomIcon(canvas);
+        if (!aroundStockFod) {
+            drawCustomIcon(canvas);
+        }
 
         postInvalidateOnAnimation();
     }

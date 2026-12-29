@@ -17,11 +17,41 @@ public final class PrefsHelper {
     public static final String PREFS_NAME = "fp_prefs";
     public static final String DE_PREFS_NAME = "fp_prefs_boot";
     public static final String PREF_DETECTION_MODE = "detection_mode";
+    public static final String PREF_RENDER_MODE = "overlay_render_mode";
+    public static final String PREF_LAST_DIAGNOSTICS = "last_lockscreen_diag";
 
     private PrefsHelper() {}
 
     public static int detectionMode(SharedPreferences sp) {
         return DetectionMode.normalize(sp.getInt(PREF_DETECTION_MODE, DetectionMode.AUTO));
+    }
+
+    public static int renderMode(SharedPreferences sp) {
+        return OverlayRenderMode.normalize(sp.getInt(PREF_RENDER_MODE, OverlayRenderMode.AUTO));
+    }
+
+    public static void saveDiagnosticsReport(Context ctx, String report) {
+        if (ctx == null || report == null) return;
+        try {
+            getPrefs(ctx).edit().putString(PREF_LAST_DIAGNOSTICS, report).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    public static String loadDiagnosticsReport(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            String s = getPrefs(ctx).getString(PREF_LAST_DIAGNOSTICS, "");
+            return s == null ? "" : s;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public static void clearDiagnosticsReport(Context ctx) {
+        if (ctx == null) return;
+        try {
+            getPrefs(ctx).edit().remove(PREF_LAST_DIAGNOSTICS).apply();
+        } catch (Throwable ignored) {}
     }
 
     public static float animSpeed(SharedPreferences sp) {
@@ -90,6 +120,7 @@ public final class PrefsHelper {
                 .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE);
             SharedPreferences.Editor ed = dst.edit();
             ed.putInt(PREF_DETECTION_MODE, detectionMode(src));
+            ed.putInt(PREF_RENDER_MODE, renderMode(src));
             ed.putBoolean(TouchDetectorOverlayService.PREF_UNLOCK_FALLBACK,
                 src.getBoolean(TouchDetectorOverlayService.PREF_UNLOCK_FALLBACK, true));
             ed.putInt("pos_x", src.getInt("pos_x", 540));

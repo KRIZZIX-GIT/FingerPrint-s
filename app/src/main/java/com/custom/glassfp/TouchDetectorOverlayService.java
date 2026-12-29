@@ -96,12 +96,24 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             iconOverlayView.setVisibility(View.VISIBLE);
             iconOverlayView.setAlpha(1f);
             iconOverlayView.prepareForWake();
+            if (iconSurface != null) {
+                iconSurface.setAlpha(1f);
+                iconSurface.setVisible(true);
+                iconSurface.requestRender();
+            }
         }
     }
 
     private LiquidDropView dropView;
+    private DisplayOverlaySurface animSurface;
     private LiquidDropView iconOverlayView;
+    private WindowManager.LayoutParams iconOverlayParams;
+    private DisplayOverlaySurface iconSurface;
     private boolean iconOverlayAttached = false;
+    private boolean displayOverlayFallbackActive = false;
+    private long lastReElevateMs = 0L;
+    private static final long RE_ELEVATE_COOLDOWN_MS = 400L;
+    private final LockscreenDiagnosticsBuffer diagBuffer = new LockscreenDiagnosticsBuffer();
     private View touchWatcher;
     private DeviceCompatProfile compatProfile = null;
 
@@ -136,6 +148,92 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private int currentDetectionMode() {
         return PrefsHelper.detectionMode(PrefsHelper.getPrefs(this));
+    }
+
+    private int currentRenderMode() {
+        return PrefsHelper.renderMode(PrefsHelper.getPrefs(this));
+    }
+
+    private boolean isHyperOs() {
+        return profile().hyperOsFodHandling();
+    }
+
+    private boolean shouldReElevateNow() {
+        int rm = currentRenderMode();
+        if (OverlayRenderMode.shouldReElevateOnFod(rm, isHyperOs(), Build.VERSION.SDK_INT)) return true;
+        return displayOverlayFallbackActive && isHyperOs();
+    }
+
+    private String readSysProp(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Object val = sp.getMethod("get", String.class, String.class).invoke(null, key, "");
+            return val == null ? "" : val.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private String buildDiagnosticsHeader() {
+        SharedPreferences sp = PrefsHelper.getPrefs(this);
+        int dm = currentDetectionMode();
+        int rm = currentRenderMode();
+        int effRm = OverlayRenderMode.resolveEffective(rm, isHyperOs(), Build.VERSION.SDK_INT);
+        String miuiVer = readSysProp("ro.miui.ui.version.name");
+        String osVer = readSysProp("ro.mi.os.version.name");
+        StringBuilder sb = new StringBuilder();
+        sb.append("App: 2.9.2-nonroot (API ").append(Build.VERSION.SDK_INT)
+          .append(", Android ").append(Build.VERSION.RELEASE).append(")\n");
+        sb.append("Device: ").append(Build.MANUFACTURER).append(" / ").append(Build.BRAND)
+          .append(" / ").append(Build.MODEL).append("\n");
+        if (!osVer.isEmpty() || !miuiVer.isEmpty()) {
+            sb.append("HyperOS/MIUI: os=").append(osVer).append(" miui=").append(miuiVer).append("\n");
+        }
+        sb.append("ROM profile: ").append(profile().rom)
+          .append(" (hyperOsFod=").append(isHyperOs()).append(")\n");
+        sb.append("Detection: ").append(DetectionMode.shortName(dm, false))
+          .append(" | Render: ").append(OverlayRenderMode.shortName(rm, false))
+          .append(" -> ").append(OverlayRenderMode.pathLabel(effRm)).append("\n");
+        sb.append("Scanner: type=").append(isOpticalScanner() ? "optical" : "ultrasonic")
+          .append(" pos=(").append(sp.getInt("pos_x", 540)).append(",").append(sp.getInt("pos_y", 1750)).append(")")
+          .append(" iconSize=").append(sp.getInt("icon_size", sp.getInt("size", 260)))
+          .append(" effectSize=").append(sp.getInt("effect_size", sp.getInt("size", 260)));
+        return sb.toString();
+    }
+
+    private void flushDiagnostics() {
+        try {
+            PrefsHelper.saveDiagnosticsReport(this, diagBuffer.formatReport(buildDiagnosticsHeader()));
+        } catch (Throwable ignored) {}
+    }
+
+    private void reElevateOverlaysIfNeeded(long now, String reason) {
+        if (!shouldReElevateNow() || !isLocked() || bouncerShown || blockedByNonFp) return;
+        if (now - lastReElevateMs < RE_ELEVATE_COOLDOWN_MS) return;
+        lastReElevateMs = now;
+        boolean reAdded = false;
+        if (iconSurface == null && iconOverlayAttached && iconOverlayView != null && iconOverlayParams != null) {
+            try {
+                wm.removeViewImmediate(iconOverlayView);
+                wm.addView(iconOverlayView, iconOverlayParams);
+                reAdded = true;
+            } catch (Throwable t) {
+                Log.w(LOG_TAG, "reElevate iconOverlay failed: " + t.getMessage());
+            }
+        }
+        if (animSurface == null && isAttached && dropView != null && dropParams != null) {
+            try {
+                wm.removeViewImmediate(dropView);
+                wm.addView(dropView, dropParams);
+                reAdded = true;
+            } catch (Throwable t) {
+                Log.w(LOG_TAG, "reElevate dropView failed: " + t.getMessage());
+            }
+        }
+        if (reAdded) {
+            Log.i(TriggerGate.TAG, "nonroot re-elevated overlays (" + reason + ")");
+            diagBuffer.recordEvent(now, "RE_ELEVATE", "re-added WM overlays (" + reason + ")");
+        }
     }
 
     private boolean isOpticalScanner() {
@@ -204,8 +302,10 @@ public class TouchDetectorOverlayService extends AccessibilityService {
     }
 
     private void logGate(String source, boolean start) {
-        Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " " + source + " decision=" + (start ? "START" : "CONTINUE")
-            + " | " + triggerGate.lastDecision() + " running=" + (dropView != null && dropView.isRunning()));
+        String msg = source + " decision=" + (start ? "START" : "CONTINUE")
+            + " | " + triggerGate.lastDecision() + " running=" + (dropView != null && dropView.isRunning());
+        Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " " + msg);
+        diagBuffer.recordEvent(SystemClock.uptimeMillis(), "GATE", msg);
     }
 
     private final Runnable iconVisibilityTick = new Runnable() {
@@ -233,12 +333,21 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     iconOverlayView.animate().cancel();
                     iconOverlayView.setVisibility(View.VISIBLE);
                     iconOverlayView.setAlpha(1f);
+                    if (iconSurface != null) {
+                        iconSurface.setAlpha(1f);
+                        iconSurface.setVisible(true);
+                        iconSurface.requestRender();
+                    }
                 }
             } else if (!iconHiddenByTouch) {
                 iconHiddenByTouch = true;
                 iconOverlayView.animate().cancel();
                 iconOverlayView.setAlpha(0f);
                 iconOverlayView.setVisibility(View.INVISIBLE);
+                if (iconSurface != null) {
+                    iconSurface.setAlpha(0f);
+                    iconSurface.setVisible(false);
+                }
             }
         } else if (visible && isLocked() && isScreenOn() && !blockedByNonFp) {
             syncIconOverlay();
@@ -471,6 +580,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     resetState(lockedNow);
                     fodTracker.onScreenOn();
                     opticalHbm.onScreenOn(now);
+                    if (lockedNow) {
+                        diagBuffer.onSessionStart(now);
+                    }
                     if (prevLocked) {
                         preShowIconOnWake();
                         mountTouchWatcher();
@@ -606,7 +718,8 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                 } else if ("icon_type".equals(key) || "icon_preset_id".equals(key) || "custom_symbol".equals(key)
                     || "pos_x".equals(key) || "pos_y".equals(key) || "icon_size".equals(key)
                     || "icon_crop_scale".equals(key) || "icon_crop_dx".equals(key)
-                    || "icon_crop_dy".equals(key) || "icon_updated_ms".equals(key)) {
+                    || "icon_crop_dy".equals(key) || "icon_updated_ms".equals(key)
+                    || PrefsHelper.PREF_RENDER_MODE.equals(key)) {
                     uiHandler.post(() -> {
                         unmountIconOverlay();
                         syncIconOverlay();
@@ -705,9 +818,28 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         int sw = screen[0];
         int sh = screen[1];
         StringBuilder dbg = new StringBuilder();
+        StringBuilder aboveDbg = new StringBuilder();
+        java.util.List<LockscreenDiagnosticsBuffer.WindowSnap> diagSnaps = new java.util.ArrayList<>();
+        int ourMaxLayer = -1;
+        boolean hasAboveOurs = false;
         try {
             java.util.List<android.view.accessibility.AccessibilityWindowInfo> wins = getWindows();
             if (wins == null) return;
+            for (android.view.accessibility.AccessibilityWindowInfo w : wins) {
+                if (w == null) continue;
+                android.view.accessibility.AccessibilityNodeInfo r = null;
+                try {
+                    r = w.getRoot();
+                    if (r != null && getPackageName().equals(
+                        r.getPackageName() == null ? "" : r.getPackageName().toString())) {
+                        int l = w.getLayer();
+                        if (l > ourMaxLayer) ourMaxLayer = l;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (r != null) { try { r.recycle(); } catch (Throwable ignored) {} }
+                }
+            }
             int[] budget = new int[]{60};
             Rect wb = new Rect();
             for (android.view.accessibility.AccessibilityWindowInfo w : wins) {
@@ -717,6 +849,10 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     CharSequence t = w.getTitle();
                     title = t == null ? null : t.toString();
                 } catch (Throwable ignored) {}
+                int winLayer = -1;
+                int winType = -1;
+                try { winLayer = w.getLayer(); } catch (Throwable ignored) {}
+                try { winType = w.getType(); } catch (Throwable ignored) {}
                 String pkg = "";
                 String rootCls = null;
                 String rootId = null;
@@ -727,12 +863,17 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     rootCls = root.getClassName() == null ? null : root.getClassName().toString();
                     rootId = root.getViewIdResourceName();
                 }
-                if (getPackageName().equals(pkg)) {
+                wb.setEmpty();
+                try { w.getBoundsInScreen(wb); } catch (Throwable ignored) {}
+                boolean own = getPackageName().equals(pkg);
+                boolean aboveOurs = LockscreenDiagnosticsBuffer.isWindowAboveOurs(winLayer, ourMaxLayer, own);
+                if (own) {
+                    diagSnaps.add(new LockscreenDiagnosticsBuffer.WindowSnap(
+                        title, pkg, winType, winLayer, wb.left, wb.top, wb.right, wb.bottom,
+                        true, false, "OURS"));
                     if (root != null) { try { root.recycle(); } catch (Throwable ignored) {} }
                     continue;
                 }
-                wb.setEmpty();
-                try { w.getBoundsInScreen(wb); } catch (Throwable ignored) {}
                 FodWindowMatcher.Kind kind = FodWindowMatcher.Kind.NONE;
                 boolean scannerOverlay = false;
                 if (FodWindowMatcher.isFodHostPackage(pkg)) {
@@ -747,10 +888,30 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                         scannerOverlay = true;
                     }
                 }
+                if (kind == FodWindowMatcher.Kind.NONE && !scannerOverlay && aboveOurs
+                    && winType == android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM
+                    && !FodWindowMatcher.isExcludedOverlayTitle(title)
+                    && FodWindowMatcher.overlapsScannerZone(wb.left, wb.top, wb.right, wb.bottom,
+                        cx, cy, hitRadius, sw, sh)) {
+                    scannerOverlay = true;
+                }
+                String tag = scannerOverlay ? "SCAN_OVL" : kind.name();
+                diagSnaps.add(new LockscreenDiagnosticsBuffer.WindowSnap(
+                    title, pkg, winType, winLayer, wb.left, wb.top, wb.right, wb.bottom,
+                    false, aboveOurs, tag));
+                if (aboveOurs) {
+                    hasAboveOurs = true;
+                    if (aboveDbg.length() < 400) {
+                        aboveDbg.append("[L").append(winLayer).append('|')
+                            .append(LockscreenDiagnosticsBuffer.windowTypeName(winType)).append('|')
+                            .append(title).append('|').append(pkg).append('|')
+                            .append(wb.width()).append('x').append(wb.height()).append(']');
+                    }
+                }
                 if (dbg.length() < 600) {
-                    dbg.append('[').append(title).append('|').append(pkg).append('|').append(wb.width())
-                        .append('x').append(wb.height()).append('|')
-                        .append(scannerOverlay ? "SCAN_OVL" : kind).append(']');
+                    dbg.append("[L").append(winLayer).append('|').append(title).append('|').append(pkg)
+                        .append('|').append(wb.width()).append('x').append(wb.height()).append('|')
+                        .append(tag).append(']');
                 }
                 if (kind != FodWindowMatcher.Kind.NONE) {
                     String key = windowKey(w, title != null ? title : (rootId != null ? rootId : rootCls));
@@ -769,16 +930,27 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         }
         long now = SystemClock.uptimeMillis();
         String snapshot = dbg.toString();
-        if (!snapshot.equals(lastFodWindowsLog) || now - lastFodLogMs > 5_000L) {
+        boolean snapshotChanged = !snapshot.equals(lastFodWindowsLog);
+        if (snapshotChanged || now - lastFodLogMs > 5_000L) {
             lastFodWindowsLog = snapshot;
             lastFodLogMs = now;
             Log.i(TriggerGate.TAG, "nonroot rom=" + profile().rom + " mode=" + currentDetectionMode()
+                + " render=" + diagBuffer.activeRenderPath() + " ourLayer=" + ourMaxLayer
                 + " fod-scan(" + why + ") windows=" + snapshot);
+            if (hasAboveOurs) {
+                Log.i(TriggerGate.TAG, "nonroot windows-above-ours(" + why + "): " + aboveDbg);
+            }
+            diagBuffer.recordWindowSnapshot(now, why, ourMaxLayer, diagSnaps);
         }
         boolean fingerAlreadyDown = iconCtl.isFingerDown();
         FodTouchTracker.Signal sig = fodTracker.onSnapshot(icons, anims, overlays, now, fingerAlreadyDown);
         if (sig != FodTouchTracker.Signal.NONE) {
+            reElevateOverlaysIfNeeded(now, "fod-" + sig);
             onFodFingerSignal(sig);
+            flushDiagnostics();
+        } else if (hasAboveOurs && snapshotChanged) {
+            reElevateOverlaysIfNeeded(now, "above-ours");
+            flushDiagnostics();
         }
     }
 
@@ -915,20 +1087,35 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             return;
         }
         SharedPreferences sp = PrefsHelper.getPrefs(this);
+        int renderMode = PrefsHelper.renderMode(sp);
+        if (OverlayRenderMode.shouldHideCustomIcon(renderMode)) {
+            unmountIconOverlay();
+            return;
+        }
         int iconType = sp.getInt("icon_type", LiquidDropView.ICON_NONE);
         if (iconType == LiquidDropView.ICON_NONE) {
             unmountIconOverlay();
             return;
         }
-        if (iconOverlayAttached && iconOverlayView != null && iconOverlayView.isAttachedToWindow()) {
+        boolean attachedNow = iconOverlayAttached && iconOverlayView != null
+            && ((iconSurface != null && iconSurface.isValid()) || iconOverlayView.isAttachedToWindow());
+        if (attachedNow) {
             boolean visible = iconCtl.isVisible(SystemClock.uptimeMillis());
             if (visible) {
                 iconOverlayView.setAlpha(1f);
                 iconOverlayView.setVisibility(View.VISIBLE);
+                if (iconSurface != null) {
+                    iconSurface.setAlpha(1f);
+                    iconSurface.setVisible(true);
+                }
                 iconHiddenByTouch = false;
             } else {
                 iconOverlayView.setAlpha(0f);
                 iconOverlayView.setVisibility(View.INVISIBLE);
+                if (iconSurface != null) {
+                    iconSurface.setAlpha(0f);
+                    iconSurface.setVisible(false);
+                }
                 iconHiddenByTouch = true;
             }
             return;
@@ -937,6 +1124,10 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         if (!iconCtl.isVisible(SystemClock.uptimeMillis()) && iconOverlayView != null) {
             iconOverlayView.setAlpha(0f);
             iconOverlayView.setVisibility(View.INVISIBLE);
+            if (iconSurface != null) {
+                iconSurface.setAlpha(0f);
+                iconSurface.setVisible(false);
+            }
             iconHiddenByTouch = true;
         }
     }
@@ -988,33 +1179,67 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             params.y = top;
             params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
 
+            int renderMode = PrefsHelper.renderMode(sp);
+            long now = SystemClock.uptimeMillis();
+            if (Build.VERSION.SDK_INT >= 34
+                && OverlayRenderMode.shouldUseDisplayOverlay(renderMode, isHyperOs(), Build.VERSION.SDK_INT)) {
+                try {
+                    DisplayOverlaySurface surf = DisplayOverlaySurface.attach(
+                        this, "GlassFP-Icon", view, left, top, box, box, 1, view.isAnimatedCustomIcon());
+                    iconSurface = surf;
+                    iconOverlayView = view;
+                    iconOverlayParams = null;
+                    iconOverlayAttached = true;
+                    displayOverlayFallbackActive = false;
+                    diagBuffer.setActiveRenderPath("display-overlay-sc", now);
+                    Log.i(LOG_TAG, "iconOverlay attached (display-overlay-sc) type=" + iconType
+                        + " at (" + cx + "," + cy + ") size=" + iconSize);
+                    return;
+                } catch (Throwable surfErr) {
+                    displayOverlayFallbackActive = true;
+                    Log.w(LOG_TAG, "iconOverlay display-overlay-sc failed, falling back to a11y: " + surfErr.getMessage());
+                    diagBuffer.recordEvent(now, "RENDER", "icon display-overlay failed: " + surfErr.getMessage());
+                }
+            }
+
             try {
                 wm.addView(view, params);
                 iconOverlayView = view;
+                iconOverlayParams = params;
                 iconOverlayAttached = true;
-                Log.i(LOG_TAG, "iconOverlay attached (a11y) type=" + iconType + " at (" + cx + "," + cy + ") size=" + iconSize);
+                String path = shouldReElevateNow() ? "a11y-re-elevate" : "a11y-standard";
+                diagBuffer.setActiveRenderPath(path, now);
+                Log.i(LOG_TAG, "iconOverlay attached (" + path + ") type=" + iconType + " at (" + cx + "," + cy + ") size=" + iconSize);
             } catch (Throwable firstErr) {
                 if (Settings.canDrawOverlays(this)) {
                     params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
                     wm.addView(view, params);
                     iconOverlayView = view;
+                    iconOverlayParams = params;
                     iconOverlayAttached = true;
+                    diagBuffer.setActiveRenderPath("app-overlay-fallback", now);
                     Log.i(LOG_TAG, "iconOverlay attached (app-overlay) type=" + iconType + " at (" + cx + "," + cy + ")");
                 }
             }
         } catch (Throwable t) {
             Log.w(LOG_TAG, "mountIconOverlay failed: " + t.getMessage());
             iconOverlayView = null;
+            iconOverlayParams = null;
             iconOverlayAttached = false;
         }
     }
 
     private void unmountIconOverlay() {
+        if (iconSurface != null) {
+            try { iconSurface.release(); } catch (Throwable ignored) {}
+            iconSurface = null;
+        }
         if (iconOverlayView != null) {
-            if (iconOverlayAttached) {
+            if (iconOverlayAttached && iconOverlayParams != null) {
                 try { wm.removeViewImmediate(iconOverlayView); } catch (Throwable ignored) {}
             }
             iconOverlayView = null;
+            iconOverlayParams = null;
             iconOverlayAttached = false;
         }
     }
@@ -1052,6 +1277,9 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
     private void onUnlocked() {
         if (unlockHandled) return;
+        diagBuffer.recordEvent(SystemClock.uptimeMillis(), "UNLOCK",
+            "unlocked; scannerTouched=" + scannerTouched + " animActive=" + animActive + " bouncer=" + bouncerShown);
+        flushDiagnostics();
         Log.i(LOG_TAG, "onUnlocked: animActive=" + animActive + " attached=" + isAttached
             + " scannerTouched=" + scannerTouched + " blockedByNonFp=" + blockedByNonFp
             + " sinceTouchMs=" + (lastTouchMs > 0L ? (SystemClock.uptimeMillis() - lastTouchMs) : -1L));
@@ -1411,6 +1639,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
 
         if (isAttached && dropView != null) {
             dropView.triggerDrop(() -> onAnimationDone(gen));
+            if (animSurface != null) animSurface.startFrameLoop();
             return;
         }
 
@@ -1440,8 +1669,11 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         float localCx = cx;
         float localCy = cy;
 
+        int renderMode = PrefsHelper.renderMode(prefs);
+        boolean aroundStock = OverlayRenderMode.shouldUseAroundStockHalo(renderMode);
         dropView = new LiquidDropView(this);
         dropView.setPreviewMode(false);
+        dropView.setAroundStockFod(aroundStock);
         dropView.setAnimMode(mode);
         dropView.setEmojiTrail(trail);
         dropView.setEmojiBurstSet(emojiSet);
@@ -1479,10 +1711,36 @@ public class TouchDetectorOverlayService extends AccessibilityService {
         dropParams.y = top;
         dropParams.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
 
+        long attachNow = SystemClock.uptimeMillis();
+        if (Build.VERSION.SDK_INT >= 34
+            && OverlayRenderMode.shouldUseDisplayOverlay(renderMode, isHyperOs(), Build.VERSION.SDK_INT)) {
+            try {
+                DisplayOverlaySurface surf = DisplayOverlaySurface.attach(
+                    this, "GlassFP-Anim", dropView, 0, 0, screenW, screenH, 2, true);
+                animSurface = surf;
+                dropParams = null;
+                isAttached = true;
+                displayOverlayFallbackActive = false;
+                String path = aroundStock ? "around-stock+display-overlay-sc" : "display-overlay-sc";
+                diagBuffer.setActiveRenderPath(path, attachNow);
+                Log.i(LOG_TAG, "playAnimation: overlay attached (" + path + ") " + screenW + "x" + screenH);
+                dropView.triggerDrop(() -> onAnimationDone(gen));
+                surf.requestRender();
+                return;
+            } catch (Throwable surfErr) {
+                displayOverlayFallbackActive = true;
+                Log.w(LOG_TAG, "playAnimation: display-overlay-sc failed, falling back to a11y: " + surfErr.getMessage());
+                diagBuffer.recordEvent(attachNow, "RENDER", "anim display-overlay failed: " + surfErr.getMessage());
+            }
+        }
+
         try {
             wm.addView(dropView, dropParams);
             isAttached = true;
-            Log.i(LOG_TAG, "playAnimation: overlay attached (a11y) " + boxW + "x" + boxH + " at (" + left + "," + top + ")");
+            String path = aroundStock ? "around-stock+a11y"
+                : (shouldReElevateNow() ? "a11y-re-elevate" : "a11y-standard");
+            diagBuffer.setActiveRenderPath(path, attachNow);
+            Log.i(LOG_TAG, "playAnimation: overlay attached (" + path + ") " + boxW + "x" + boxH + " at (" + left + "," + top + ")");
             dropView.triggerDrop(() -> onAnimationDone(gen));
         } catch (Throwable t) {
             if (Settings.canDrawOverlays(this)) {
@@ -1490,6 +1748,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
                     dropParams.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
                     wm.addView(dropView, dropParams);
                     isAttached = true;
+                    diagBuffer.setActiveRenderPath("app-overlay-fallback", attachNow);
                     Log.i(LOG_TAG, "playAnimation: overlay attached (app-overlay fallback) " + boxW + "x" + boxH);
                     dropView.triggerDrop(() -> onAnimationDone(gen));
                     return;
@@ -1499,6 +1758,7 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             }
             animActive = false;
             Log.w(LOG_TAG, "playAnimation: addView failed", t);
+            diagBuffer.recordEvent(attachNow, "RENDER", "anim addView failed: " + t.getMessage());
             scheduleIconOverlayWatchdog();
         }
     }
@@ -1525,11 +1785,15 @@ public class TouchDetectorOverlayService extends AccessibilityService {
             unmountTouchWatcher();
             unmountIconOverlay();
         }
+        if (animSurface != null) {
+            try { animSurface.release(); } catch (Throwable ignored) {}
+            animSurface = null;
+        }
         if (dropView != null) {
             dropView.cancelRevealAnimation();
             dropView.setAlpha(0f);
             dropView.setVisibility(View.GONE);
-            if (isAttached) {
+            if (isAttached && dropParams != null) {
                 try { wm.removeViewImmediate(dropView); } catch (Throwable ignored) {}
             }
             dropView = null;
